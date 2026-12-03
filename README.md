@@ -56,17 +56,19 @@ Production build:
 npm run build
 ```
 
-
 ## Android application foundation
 
-The native Android project is in `android/` and uses Kotlin, Jetpack Compose, and Android's `VpnService` consent flow.
+The native Android project is in `android/` and uses Kotlin, Jetpack Compose, Android's `VpnService` consent flow, and the official WireGuard tunnel library.
 
 Current Android foundation:
 - Native Home Mode and Remote Mode screens.
 - Android VPN permission request and permission-state display.
-- VPN service declaration registered with Android.
-- A fail-closed service placeholder that stops if started; it does not create a tunnel or route packets.
-- GitHub Actions build workflow for the Android debug APK.
+- WireGuard tunnel controller adapter for trusted, authenticated configurations.
+- Device-local WireGuard keypair generation. The private key is encrypted at rest using an AES key held by Android Keystore.
+- HTTPS enrollment client that submits a short-lived enrollment token and the device's public key only.
+- Backend registration validates the public key, atomically consumes the one-time enrollment token, and records the device as a pending remote client.
+- Node tests cover valid, malformed, non-canonical, wrong-length, and all-zero public keys.
+- GitHub Actions runs the Node validation tests, assembles the Android debug APK, and uploads the artifact.
 
 Build from the repository root on a machine with JDK 17, Android SDK platform 35, and Gradle 8.9:
 
@@ -76,11 +78,6 @@ gradle -p android :app:assembleDebug
 
 The debug APK is produced at `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-**Not implemented yet:** WireGuard tunnel engine, gateway packet forwarding, remote peer connection, relay fallback, persistent background operation, and real public-IP egress verification. Android VPN permission alone does not mean the phone is acting as a gateway. Do not use this foundation build as a working VPN.
+**Still not implemented or verified:** invitation-link/QR deep-link handling inside Android, a WireGuard server on the home phone, gateway packet forwarding/NAT, complete peer configuration with a real home endpoint, peer discovery, relay fallback, persistent background operation/reconnect, and real public-IP egress verification. The enrollment helper is not yet connected to the app's UI, and no tunnel is activated. Do not use this build as a working VPN.
 
-
-## WireGuard engine integration milestone
-
-The Android app now embeds the official WireGuard Android tunnel library from Maven Central and registers its `GoBackend.VpnService`. A small Kotlin adapter parses a configuration supplied by a future authenticated backend and can request tunnel start/stop after Android VPN consent.
-
-This is an engine integration foundation, **not a working ONEWIFI remote gateway**. The app does not yet provision peer keys/configurations, run a WireGuard server on the home phone, forward/NAT remote-device packets through the phone's WiFi connection, discover peers, provide relay fallback, or verify public-IP egress. The controller is not wired to a user-facing connect action until secure provisioning and gateway-side forwarding are implemented. Never place private keys in source control, QR codes, logs, or client-visible dashboard data.
+Never place private keys in source control, QR codes, logs, or client-visible dashboard data.
