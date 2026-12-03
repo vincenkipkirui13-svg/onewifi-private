@@ -93,9 +93,11 @@ class GatewayPeerSyncApi {
     }
 
     private fun isReservedPeerAddress(value: String): Boolean {
-        val match = Regex("^10\\\\.77\\\\.0\\\\.(\\\\d{1,3})/32$").matchEntire(value) ?: return false
-        val host = match.groupValues[1].toIntOrNull() ?: return false
-        return host in 2..254
+        val parts = value.removeSuffix("/32").split(".")
+        if (!value.endsWith("/32") || parts.size != 4) return false
+        if (parts[0] != "10" || parts[1] != "77" || parts[2] != "0") return false
+        val host = parts[3].toIntOrNull() ?: return false
+        return parts[3] == host.toString() && host in 2..254
     }
 
 }
