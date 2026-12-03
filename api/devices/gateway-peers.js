@@ -46,28 +46,17 @@ export default async function handler(req, res) {
       return json(res, 200, { peers, count: peers.length, vpnReady: false });
     }
 
-    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
-    const assignmentId = String(body.assignmentId || '');
-    if (!/^[0-9a-f-]{36}$/i.test(assignmentId)) {
-      return json(res, 400, { error: 'A valid peer assignment ID is required.' });
-    }
-    const rows = await sql`
-      UPDATE wireguard_peer_assignments
-      SET status = 'active', installed_at = now(), updated_at = now()
-      WHERE id = ${assignmentId}::uuid
-        AND owner_id = ${device.owner_id}
-        AND gateway_device_id = ${device.id}::uuid
-        AND status = 'pending_gateway_installation'
-        AND EXISTS (
-          SELECT 1 FROM registered_devices remote
-          WHERE remote.id = wireguard_peer_assignments.remote_device_id
-            AND remote.status = 'active'
-            AND remote.public_key IS NOT NULL
-        )
-      RETURNING id, assigned_address, status, installed_at
-    `;
-    if (!rows.length) return json(res, 404, { error: 'Pending peer assignment was not found or is no longer eligible.' });
-    return json(res, 200, { acknowledged: true, peer: rows[0], vpnReady: false });
+    // Do not trust a device-side assertion as proof that the native
+    // WireGuard peer was installed. The current Android gateway engine is
+    // experimental and single-peer; no server acknowledgement is accepted
+    // until a future authenticated installation proof is implemented.
+    return json(res, 409, {
+      acknowledged: false,
+      status: 'gateway_installation_unverified',
+      vpnReady: false,
+      message: 'Peer installation cannot be acknowledged until the gateway engine reports a verified installation.'
+    });
+
   } catch (error) {
     console.error('ONEWIFI gateway peer sync failed', error?.message || error);
     return json(res, 500, { error: 'Could not synchronize gateway peers.' });
