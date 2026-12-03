@@ -26,13 +26,13 @@ The current ONEWIFI `GoBackend` dependency is the official WireGuard Android cli
 
 ## Prototype integration progress
 
-An isolated Android arm64 Rust/JNI proof-of-concept crate now exists at `android/gateway-native`, using the published `libwgslirpy` library. A narrow Kotlin bridge exposes create/configure/run/stop/destroy operations. The Android CI workflow cross-compiles the native library for arm64 and packages it into the debug APK.
+An isolated Android arm64 Rust/JNI proof-of-concept crate now exists at `android/gateway-native`, using the published `libwgslirpy` library. A narrow Kotlin bridge exposes create/configure/run/stop/destroy operations. The Android CI workflow cross-compiles the native library for arm64 and packages it into the debug APK. A local `GatewayConfigBuilder` now validates the single queued peer's canonical WireGuard public key and reserved `10.77.0.2/32`–`10.77.0.254/32` address, then creates an inbound-listening configuration with no fixed peer endpoint. The gateway private key is obtained from the device's encrypted local key store for this in-process builder only; it is not sent to the backend.
 
 This is engine scaffolding only:
 - The app does not start the native gateway automatically. The service is explicitly started only when a validated configuration is supplied; no such end-user flow is wired yet.
 - A private, non-exported Android foreground service now owns the experimental native engine lifecycle. It requires an in-memory configuration supplied by a visible in-process caller; no configuration is persisted or placed in an Intent. No production caller currently supplies a peer configuration, so the service cannot yet be started by normal app UI.
-- No real endpoint discovery, NAT traversal, or relay is implemented.
-- No peer installation acknowledgement is sent.
+- No real endpoint discovery, NAT traversal, or relay is implemented. The engine can learn the remote UDP source address after an authenticated peer initiates contact, but the home gateway still needs a reachable public UDP endpoint or a separately designed relay.
+- The validated configuration builder is not yet connected to the foreground service or an owner-facing start action. No peer installation acknowledgement is sent.
 - The native engine supports one peer per instance, not a multi-peer server.
 - No real-device traffic, DNS, sleep/wake, or egress test has passed yet.
 
