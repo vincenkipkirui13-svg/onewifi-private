@@ -84,7 +84,7 @@ export default async function handler(req, res) {
           (owner_id, gateway_device_id, remote_device_id, assigned_address, status)
         SELECT gateway.owner_id, gateway.id, ${device.id}::uuid, available_address.address, 'pending_gateway_installation'
         FROM gateway CROSS JOIN available_address
-        ON CONFLICT (remote_device_id) DO NOTHING
+        ON CONFLICT (remote_device_id) WHERE status <> 'revoked' DO NOTHING
         RETURNING id, assigned_address, status
       `;
       if (!rows.length) return json(res, 409, { provisioned: false, status: 'capacity_or_race', message: 'A peer assignment could not be created. Refresh and try again.' });
