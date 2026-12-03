@@ -30,13 +30,25 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK
+      - name: Set up Android SDK and NDK
         uses: android-actions/setup-android@v3
         with:
-          packages: platform-tools
+          packages: platform-tools ndk;27.2.12479018
 
       - name: Install Android platform
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Rust for Android arm64
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Build experimental userspace gateway
+        working-directory: android/gateway-native
+        run: cargo ndk -t arm64-v8a -o ../app/src/main/jniLibs build --release
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
