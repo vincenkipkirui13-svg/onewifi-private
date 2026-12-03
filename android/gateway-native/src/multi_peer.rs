@@ -189,7 +189,13 @@ impl MultiPeerSessionRegistry {
                 },
                 TunnResult::Err(_) => continue,
                 TunnResult::WriteToNetwork(packet) => {
-                    peer.endpoint = Some(source);
+                    // A handshake-init response can be emitted before the
+                    // remote peer proves possession of its private key. Send
+                    // it to this datagram's source, but do not pin that source
+                    // as the peer endpoint until an authenticated packet arrives.
+                    if receiver_index.is_some() {
+                        peer.endpoint = Some(source);
+                    }
                     let mut packets = vec![packet.to_vec()];
                     loop {
                         match peer._tunnel.decapsulate(None, &[], &mut output) {
@@ -208,7 +214,7 @@ impl MultiPeerSessionRegistry {
                     };
                 }
                 TunnResult::WriteToTunnelV4(packet, destination) => {
-                    if destination != peer.assigned_ip {
+                    if !ipv4_source_matches(packet, peer.assigned_ip) {
                         return GatewayPacketResult::Dropped;
                     }
                     peer.endpoint = Some(source);
@@ -217,12 +223,9 @@ impl MultiPeerSessionRegistry {
                         destination,
                     };
                 }
-                TunnResult::WriteToTunnelV6(packet, destination) => {
-                    peer.endpoint = Some(source);
-                    return GatewayPacketResult::DecapsulatedIpv6 {
-                        packet: packet.to_vec(),
-                        destination,
-                    };
+                TunnResult::WriteToTunnelV6(_, _) => {
+                    // This prototype provisions IPv4 /32 addresses only.
+                    return GatewayPacketResult::Dropped;
                 }
             }
         }
@@ -285,6 +288,18 @@ impl MultiPeerSessionRegistry {
     }
 }
 
+fn ipv4_source_matches(packet: &[u8], expected_source: Ipv4Addr) -> bool {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return false;
+    }
+    let header_length = usize::from(packet[0] & 0x0f) * 4;
+    if header_length < 20 || packet.len() < header_length {
+        return false;
+    }
+    let actual_source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    actual_source == expected_source
+}
+
 fn decode_canonical_key(value: &str, label: &str) -> Result<Vec<u8>, String> {
     let decoded = STANDARD.decode(value)
         .map_err(|_| format!("{label} must be valid standard Base64."))?;
@@ -324,7 +339,7 @@ mod tests {
     }
 
     #[test]
-    fn handshake_initiation_is_authenticated_by_the_matching_peer_session() {
+    fn endpoint_is_pinned_only_after_authenticated_peer_data() {
         let (gateway_private, gateway_public) = keypair(71);
         let (remote_private, remote_public) = keypair(72);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
@@ -348,22 +363,41 @@ mod tests {
             7,
             None,
         ).unwrap();
-        let mut initiation = [0u8; 256];
-        let request = match remote.format_handshake_initiation(&mut initiation, false) {
+
+        let source = SocketAddr::from(([192, 0, 2, 10], 51820));
+        let mut initiation_buffer = [0u8; 256];
+        let initiation = match remote.format_handshake_initiation(&mut initiation_buffer, false) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
             other => panic!("Expected handshake initiation, got {other:?}"),
         };
+        let response = registry.process_datagram(source, &initiation);
+        let GatewayPacketResult::SendToNetwork { packets, endpoint, .. } = response else {
+            panic!("Expected a handshake response.");
+        };
+        assert_eq!(endpoint, source);
+        assert_eq!(registry.peer_endpoint(&remote_public), None);
 
-        assert_eq!(
-            MultiPeerSessionRegistry::receiver_index_hint(&request).unwrap(),
-            None
-        );
-        let response = registry.process_datagram(
-            SocketAddr::from(([192, 0, 2, 10], 51820)),
-            &request,
-        );
-        assert!(matches!(response, GatewayPacketResult::SendToNetwork { .. }));
-        assert_eq!(registry.peer_endpoint(&remote_public), Some(SocketAddr::from(([192, 0, 2, 10], 51820))));
+        let mut remote_output = [0u8; 256];
+        for packet in packets {
+            let _ = remote.decapsulate(Some(source.ip()), &packet, &mut remote_output);
+        }
+
+        let mut inner_packet = vec![0u8; 20];
+        inner_packet[0] = 0x45;
+        inner_packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        inner_packet[8] = 64;
+        inner_packet[9] = 1;
+        inner_packet[12..16].copy_from_slice(&[10, 77, 0, 2]);
+        inner_packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        let mut encrypted_buffer = [0u8; 256];
+        let encrypted = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected encrypted WireGuard data, got {other:?}"),
+        };
+
+        let accepted = registry.process_datagram(source, &encrypted);
+        assert!(matches!(accepted, GatewayPacketResult::DecapsulatedIpv4 { .. }));
+        assert_eq!(registry.peer_endpoint(&remote_public), Some(source));
     }
 
     #[test]
