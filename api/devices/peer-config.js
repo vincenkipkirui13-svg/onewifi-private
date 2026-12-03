@@ -16,7 +16,7 @@ export default async function handler(req, res) {
     const sql = neon(process.env.DATABASE_URL);
     const device = await authenticateDevice(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
-    if (device.status !== 'active' || device.device_type !== 'remote_client') {
+    if (device.status !== 'active' || device.device_type !== 'remote_client' || device.is_home_gateway) {
       return json(res, 403, { error: 'Only an owner-approved remote device can request peer configuration.' });
     }
 
