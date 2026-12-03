@@ -9,7 +9,7 @@ use std::net::Ipv4Addr;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use boringtun::noise::Tunn;
+use boringtun::noise::{Packet, Tunn};
 use boringtun::x25519::{PublicKey, StaticSecret};
 
 pub const MAX_PROTOTYPE_PEERS: usize = 3;
@@ -20,6 +20,7 @@ struct PeerSession {
     _tunnel: Tunn,
     assigned_ip: Ipv4Addr,
     _public_key: PublicKey,
+    index: u32,
 }
 
 /// Owns one gateway identity and multiple independent WireGuard peer sessions.
@@ -28,6 +29,7 @@ struct PeerSession {
 pub struct MultiPeerSessionRegistry {
     gateway_private_key: StaticSecret,
     peers: HashMap<String, PeerSession>,
+    peer_by_index: HashMap<u32, String>,
     ip_owners: HashMap<Ipv4Addr, String>,
     next_index: u32,
 }
@@ -43,6 +45,7 @@ impl MultiPeerSessionRegistry {
         Ok(Self {
             gateway_private_key: StaticSecret::from(key),
             peers: HashMap::new(),
+            peer_by_index: HashMap::new(),
             ip_owners: HashMap::new(),
             next_index: 1,
         })
@@ -79,12 +82,13 @@ impl MultiPeerSessionRegistry {
         }
 
         let public_key = PublicKey::from(public_key_bytes);
+        let peer_index = self.next_index;
         let tunnel = Tunn::new(
             self.gateway_private_key.clone(),
             public_key.clone(),
             None,
             Some(25),
-            self.next_index,
+            peer_index,
             None,
         )
         .map_err(|_| "Could not create the WireGuard peer session.".to_string())?;
@@ -92,9 +96,10 @@ impl MultiPeerSessionRegistry {
             .ok_or_else(|| "WireGuard peer index space exhausted.".to_string())?;
 
         self.ip_owners.insert(ip, peer_public_key_base64.to_string());
+        self.peer_by_index.insert(peer_index, peer_public_key_base64.to_string());
         self.peers.insert(
             peer_public_key_base64.to_string(),
-            PeerSession { _tunnel: tunnel, assigned_ip: ip, _public_key: public_key },
+            PeerSession { _tunnel: tunnel, assigned_ip: ip, _public_key: public_key, index: peer_index },
         );
         Ok(())
     }
@@ -104,6 +109,7 @@ impl MultiPeerSessionRegistry {
             return false;
         };
         self.ip_owners.remove(&peer.assigned_ip);
+        self.peer_by_index.remove(&peer.index);
         true
     }
 
@@ -120,6 +126,24 @@ impl MultiPeerSessionRegistry {
 
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// Resolve a WireGuard receiver-index hint to a registered peer.
+    /// This is only a lookup hint; BoringTun must still authenticate the packet.
+    pub fn peer_for_receiver_index(&self, receiver_index: u32) -> Option<&str> {
+        self.peer_by_index.get(&(receiver_index >> 8)).map(String::as_str)
+    }
+
+    /// Parse a datagram for a receiver-index hint. Handshake initiation has none.
+    pub fn receiver_index_hint(datagram: &[u8]) -> Result<Option<u32>, String> {
+        match Tunn::parse_incoming_packet(datagram)
+            .map_err(|_| "Malformed WireGuard packet.".to_string())?
+        {
+            Packet::HandshakeInit(_) => Ok(None),
+            Packet::HandshakeResponse(packet) => Ok(Some(packet.receiver_idx)),
+            Packet::PacketCookieReply(packet) => Ok(Some(packet.receiver_idx)),
+            Packet::PacketData(packet) => Ok(Some(packet.receiver_idx)),
+        }
     }
 }
 
@@ -156,6 +180,14 @@ mod tests {
         assert!(registry.peer_owns_address(&peer_a, "10.77.0.2"));
         assert!(registry.peer_owns_address(&peer_b, "10.77.0.3"));
         assert!(!registry.peer_owns_address(&peer_a, "10.77.0.3"));
+        assert_eq!(registry.peer_for_receiver_index(1 << 8), Some(peer_a.as_str()));
+        assert_eq!(registry.peer_for_receiver_index(2 << 8), Some(peer_b.as_str()));
+        assert_eq!(registry.peer_for_receiver_index(99 << 8), None);
+    }
+
+    #[test]
+    fn malformed_wireguard_datagrams_are_rejected() {
+        assert!(MultiPeerSessionRegistry::receiver_index_hint(&[1, 2, 3]).is_err());
     }
 
     #[test]
@@ -196,6 +228,8 @@ mod tests {
         assert!(!registry.contains_peer(&peer_a));
         assert!(registry.contains_peer(&peer_b));
         assert!(!registry.peer_owns_address(&peer_a, "10.77.0.2"));
+        assert_eq!(registry.peer_for_receiver_index(1 << 8), None);
+        assert_eq!(registry.peer_for_receiver_index(2 << 8), Some(peer_b.as_str()));
         assert!(registry.peer_owns_address(&peer_b, "10.77.0.3"));
     }
 
