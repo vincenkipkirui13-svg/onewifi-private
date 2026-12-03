@@ -65,7 +65,8 @@ Current Android foundation:
 - Android VPN permission request and permission-state display.
 - WireGuard tunnel controller adapter for trusted, authenticated configurations.
 - Device-local WireGuard keypair generation. The private key is encrypted at rest using an AES key held by Android Keystore.
-- HTTPS enrollment client that submits a short-lived enrollment token and the device's public key only.
+- HTTPS invitation verification and device enrollment inside the Android app. The invitation code arrives through a verified-domain-style HTTPS intent or the private `onewifi://join` scheme; the password is entered separately in the app.
+- Device enrollment submits a short-lived one-use token and the device's public key only. Browser-based invitation verification is intentionally disabled so it cannot consume a one-use invitation before the Android device registers.
 - Backend registration validates the public key, atomically consumes the one-time enrollment token, and records the device as a pending remote client.
 - Node tests cover valid, malformed, non-canonical, wrong-length, and all-zero public keys.
 - GitHub Actions runs the Node validation tests, assembles the Android debug APK, and uploads the artifact.
@@ -78,6 +79,6 @@ gradle -p android :app:assembleDebug
 
 The debug APK is produced at `android/app/build/outputs/apk/debug/app-debug.apk`.
 
-**Still not implemented or verified:** invitation-link/QR deep-link handling inside Android, a WireGuard server on the home phone, gateway packet forwarding/NAT, complete peer configuration with a real home endpoint, peer discovery, relay fallback, persistent background operation/reconnect, and real public-IP egress verification. The enrollment helper is not yet connected to the app's UI, and no tunnel is activated. Do not use this build as a working VPN.
+**Still not implemented or verified:** automatic Android App Links domain verification (requires a production signing certificate fingerprint and `/.well-known/assetlinks.json`), a WireGuard server on the home phone, gateway packet forwarding/NAT, complete peer configuration with a real home endpoint, peer discovery, relay fallback, persistent background operation/reconnect, and real public-IP egress verification. The current HTTPS intent filter may offer ONEWIFI as an app choice; the private `onewifi://join` scheme is also supported. No tunnel is activated. Do not use this build as a working VPN.
 
 Never place private keys in source control, QR codes, logs, or client-visible dashboard data.
