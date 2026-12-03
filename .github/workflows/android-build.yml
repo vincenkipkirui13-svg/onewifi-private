@@ -2,6 +2,9 @@ name: Android build
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - feat/android-gateway-foundation
   pull_request:
     branches:
       - main
