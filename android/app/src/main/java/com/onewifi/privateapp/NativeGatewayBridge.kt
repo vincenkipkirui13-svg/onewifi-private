@@ -3,17 +3,17 @@ package com.onewifi.privateapp
 /**
  * Narrow JNI boundary for the experimental userspace gateway.
  *
- * The native engine is a one-peer proof of concept. It must only be invoked
- * from a dedicated worker thread; run() blocks until the engine exits or
- * stop() is requested. Never log the TOML passed to configure(), because it
- * contains the gateway private key.
+ * The native engine is a one-peer proof of concept. run() blocks until the
+ * engine exits or stop() is requested. Call run() on a dedicated worker
+ * thread, then call destroy() only after run() has returned. Never log the
+ * TOML passed to configure(), because it contains the gateway private key.
  */
 internal object NativeGatewayBridge {
     @Volatile
     private var loadFailure: String? = null
 
     val isAvailable: Boolean
-        get() = loadFailure == null && loadLibrary()
+        get() = loadLibrary()
 
     @Synchronized
     private fun loadLibrary(): Boolean {
@@ -49,17 +49,20 @@ internal object NativeGatewayBridge {
         check(error == null) { error ?: "Native gateway configuration failed." }
     }
 
-    /**
-     * Blocking call. Run on Dispatchers.IO or a dedicated executor, never on
-     * the Android main thread. A null return means stop() was requested.
-     */
     fun run(handle: Long): String? {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
         return nativeRun(handle)
     }
 
-    fun stopAndDestroy(handle: Long) {
+    fun stop(handle: Long) {
+        if (handle == 0L || !loadLibrary()) return
+        val error = nativeStop(handle)
+        check(error == null) { error ?: "Could not stop the native gateway." }
+    }
+
+    /** Call only after run(handle) has returned. */
+    fun destroy(handle: Long) {
         if (handle == 0L || !loadLibrary()) return
         nativeDestroy(handle)
     }
@@ -67,5 +70,6 @@ internal object NativeGatewayBridge {
     private external fun nativeCreate(): Long
     private external fun nativeSetConfig(handle: Long, tomlConfig: String): String?
     private external fun nativeRun(handle: Long): String?
+    private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)
 }
