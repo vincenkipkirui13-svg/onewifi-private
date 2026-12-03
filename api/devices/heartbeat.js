@@ -14,6 +14,7 @@ export default async function handler(req, res) {
 
   try {
     const sql = neon(process.env.DATABASE_URL);
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     const device = await authenticateDevice(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed. Re-enrol this device if its credential has expired.' });
 
@@ -37,12 +38,21 @@ export default async function handler(req, res) {
 
     const current = updated[0];
     if (current.is_home_gateway) {
+      const endpointHost = String(body.endpointHost || '').trim();
+      const endpointPort = Number(body.endpointPort);
+      const transportReady = body.transportReady === true &&
+        /^[A-Za-z0-9.-]{1,253}$/.test(endpointHost) &&
+        Number.isInteger(endpointPort) && endpointPort >= 1 && endpointPort <= 65535;
+      const endpointMetadata = JSON.stringify(transportReady
+        ? { endpointHost, endpointPort, transportReady: true }
+        : { transportReady: false });
       await sql`
         INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
-        VALUES (${device.owner_id}, ${device.id}::uuid, 'online', '{}'::jsonb, now(), now())
+        VALUES (${device.owner_id}, ${device.id}::uuid, 'online', ${endpointMetadata}::jsonb, now(), now())
         ON CONFLICT (owner_id) DO UPDATE SET
           device_id = EXCLUDED.device_id,
           status = 'online',
+          endpoint_metadata = EXCLUDED.endpoint_metadata,
           last_heartbeat_at = now(),
           updated_at = now()
       `;
