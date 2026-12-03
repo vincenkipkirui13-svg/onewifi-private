@@ -149,7 +149,7 @@ impl MultiPeerSessionRegistry {
     ///
     /// The caller owns the shared UDP socket and must send every
     /// SendToNetwork result to the datagram's source SocketAddr. Endpoint
-    /// Endpoint changes are accepted only after BoringTun returns a non-error
+    /// changes are accepted only after BoringTun returns a non-error
     /// result for the selected peer. Forwarding remains a separate milestone.
     pub fn process_datagram(
         &mut self,
