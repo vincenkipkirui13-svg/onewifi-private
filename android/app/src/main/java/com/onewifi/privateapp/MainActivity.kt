@@ -142,7 +142,18 @@ class MainActivity : ComponentActivity() {
                     deviceName,
                     publicKey
                 )
-                joinMessage = "Device registered as ${result.status}. Your private key stayed on this phone. The VPN is not active yet."
+                withContext(Dispatchers.IO) {
+                    DeviceKeyStore(this@MainActivity).saveDeviceCredential(result.deviceCredential)
+                }
+                val heartbeat = DeviceHeartbeatApi().sendHeartbeat(
+                    ONEWIFI_SERVICE_URL,
+                    result.deviceCredential
+                )
+                joinMessage = if (heartbeat.approved) {
+                    "Device registered and authenticated. Connection status: ${heartbeat.connectionStatus}. Your private key stayed on this phone. The VPN is not active yet."
+                } else {
+                    "Device registered as ${result.status}. Waiting for owner approval. Your private key stayed on this phone. The VPN is not active yet."
+                }
                 invitationCode = ""
             } catch (error: Exception) {
                 joinMessage = error.message ?: "Could not join the family network. Please try again."
