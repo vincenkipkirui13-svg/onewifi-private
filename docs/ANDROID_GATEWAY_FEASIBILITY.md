@@ -64,3 +64,10 @@ If the prototype cannot be built and maintained against the current Android tool
 - Never return client private keys from the backend.
 - Never route traffic to a gateway that has not been owner-approved, recently authenticated, and explicitly started by its owner.
 - Failure must be closed: no fake connected state and no fallback that silently leaks traffic outside the intended tunnel.
+
+
+## Remote Android peer provisioning client
+
+The Android remote-mode screen now exposes an authenticated request/check action for approved remote devices. It calls `POST /api/devices/peer-config` to request or reuse a peer assignment, then calls `GET` only when the assignment is already reported as installed. The Kotlin client validates the returned gateway public key, endpoint hostname and port, assigned tunnel address, and allowed-route values before representing any peer configuration in memory.
+
+The client never sends the remote device's private key and never starts the VPN from this response. Expected waiting states (gateway offline, awaiting gateway installation, or endpoint not verified) are displayed as non-connected states. The API's current heartbeat policy deliberately keeps `transportReady=false`, so an endpoint is not released until a future server-verified reachability mechanism is implemented. Even if peer parameters become available later, the tunnel must remain inactive until the gateway data plane and end-to-end egress are tested.
