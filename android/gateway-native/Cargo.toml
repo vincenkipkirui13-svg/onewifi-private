@@ -1,0 +1,30 @@
+[package]
+name = "onewifi-gateway-native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+name = "onewifi_gateway"
+crate-type = ["cdylib"]
+
+[dependencies]
+anyhow = "1.0"
+jni = "0.21.1"
+libwgslirpy = "0.2.0"
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.31", features = ["rt", "sync", "macros", "net", "time"] }
+toml = "0.7"
+tracing = { version = "0.1", features = ["release_max_level_debug"] }
+tracing-android = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+
+[profile.release]
+opt-level = "s"
+debug = 1
+rpath = false
+lto = true
+debug-assertions = false
+codegen-units = 1
+incremental = false
+panic = "abort"
