@@ -113,3 +113,12 @@ The Android home-gateway WireGuard server, background peer polling/installation,
 The Android Home Mode screen now detects whether the enrolled, owner-approved device is the selected home gateway. While the app is foregrounded it refreshes the authenticated heartbeat and, for the selected gateway only, retrieves the pending peer queue. Owners can also manually refresh the queue. The app currently displays the pending count and a clear not-installed status.
 
 This is intentionally not a peer installer. The current Android WireGuard `GoBackend` integration is a client-tunnel primitive; it does not expose a supported API to run a WireGuard server that accepts incoming family peers and forwards their traffic through the phone's Wi-Fi. The Android sync client therefore does not acknowledge a peer as installed. A separate gateway-side transport/server implementation must be selected and tested before acknowledgement or peer configuration release can be enabled.
+
+
+### Android home-gateway feasibility decision
+
+The next transport prototype is being evaluated separately from the existing WireGuard client tunnel. Android's `VpnService` does not provide general kernel forwarding/NAT controls, and the current WireGuard `GoBackend` is a client-tunnel backend rather than a multi-client server.
+
+A userspace candidate, `wgslirpy` (with the `wgserve` Android JNI example), can accept WireGuard traffic and proxy TCP/UDP through ordinary host sockets without root. It is an older, limited-scope project and documents one peer per instance, so it is only a one-peer proof-of-concept candidate. It is not yet approved for production or multi-device use.
+
+See [docs/ANDROID_GATEWAY_FEASIBILITY.md](docs/ANDROID_GATEWAY_FEASIBILITY.md) for the decision, risks, proof gates, and fail-closed requirements. Until those gates pass, ONEWIFI must continue to show the gateway/VPN as not ready and must not acknowledge peer installation.
