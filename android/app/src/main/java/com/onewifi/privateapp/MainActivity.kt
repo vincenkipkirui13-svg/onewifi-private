@@ -40,6 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -55,6 +58,7 @@ class MainActivity : ComponentActivity() {
     private var invitationCode by mutableStateOf("")
     private var joinMessage by mutableStateOf("")
     private var joining by mutableStateOf(false)
+    private var heartbeatJob: Job? = null
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -87,6 +91,32 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        heartbeatJob?.cancel()
+        heartbeatJob = lifecycleScope.launch {
+            while (isActive) {
+                try {
+                    val credential = withContext(Dispatchers.IO) {
+                        DeviceKeyStore(this@MainActivity).getDeviceCredential()
+                    }
+                    if (!credential.isNullOrBlank()) {
+                        DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+                    }
+                } catch (_: Exception) {
+                    // A missed heartbeat is safe: the server will age this device offline.
+                }
+                delay(30_000)
+            }
+        }
+    }
+
+    override fun onStop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {
