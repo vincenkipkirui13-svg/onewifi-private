@@ -396,6 +396,17 @@ mod tests {
         let accepted = registry.process_datagram(source, &encrypted);
         assert!(matches!(accepted, GatewayPacketResult::DecapsulatedIpv4 { .. }));
         assert_eq!(registry.peer_endpoint(&remote_public), Some(source));
+
+        // A cryptographically valid packet must still be rejected if the peer
+        // spoofs another device's assigned tunnel address.
+        inner_packet[12..16].copy_from_slice(&[10, 77, 0, 99]);
+        let spoofed = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected encrypted spoofed packet, got {other:?}"),
+        };
+        let rejected = registry.process_datagram(source, &spoofed);
+        assert_eq!(rejected, GatewayPacketResult::Dropped);
+        assert_eq!(registry.peer_endpoint(&remote_public), Some(source));
     }
 
     #[test]
