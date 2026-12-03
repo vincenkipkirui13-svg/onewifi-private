@@ -1,13 +1,16 @@
 use jni::objects::{JObject, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
 pub mod multi_peer;
+pub mod udp_listener;
+
+use multi_peer::MultiPeerSessionRegistry;
 
 struct GatewayInstance {
     config: Option<GatewayConfig>,
@@ -19,33 +22,15 @@ struct GatewayInstance {
 #[serde(deny_unknown_fields)]
 struct GatewayConfig {
     private_key: String,
-    peer_key: String,
-    peer_endpoint: Option<SocketAddr>,
-    keepalive_interval: Option<u16>,
     bind_ip_port: SocketAddr,
-    dns_addr: Option<SocketAddr>,
-    pingable: Option<IpAddr>,
-    mtu: usize,
-    tcp_buffer_size: usize,
-    #[serde(default)]
-    incoming_udp: Vec<PortForward>,
-    #[serde(default)]
-    incoming_tcp: Vec<PortForward>,
-    transmit_queue_capacity: usize,
+    peers: Vec<PeerConfig>,
 }
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PortForward {
-    host: SocketAddr,
-    src: Option<SocketAddr>,
-    dst: SocketAddr,
-}
-
-impl From<PortForward> for libwgslirpy::router::PortForward {
-    fn from(value: PortForward) -> Self {
-        Self { host: value.host, src: value.src, dst: value.dst }
-    }
+struct PeerConfig {
+    public_key: String,
+    assigned_address: String,
 }
 
 fn java_string(env: &mut JNIEnv, message: &str) -> jstring {
@@ -83,14 +68,22 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
         Err(_) => return java_string(&mut env, "Gateway configuration is invalid."),
     };
 
-    if libwgslirpy::parsebase64_32(&parsed.peer_key).is_err()
-        || libwgslirpy::parsebase64_32(&parsed.private_key).is_err()
-        || parsed.mtu < 576
-        || parsed.mtu > 1420
-        || parsed.tcp_buffer_size == 0
-        || parsed.transmit_queue_capacity == 0
+    if !(1024..=65535).contains(&parsed.bind_ip_port.port())
+        || parsed.peers.is_empty()
+        || parsed.peers.len() > multi_peer::MAX_PROTOTYPE_PEERS
     {
-        return java_string(&mut env, "Gateway key or transport settings are invalid.");
+        return java_string(&mut env, "Gateway listener or peer settings are invalid.");
+    }
+
+    // Validate the complete peer set before storing any configuration.
+    let mut validation_registry = match MultiPeerSessionRegistry::new(&parsed.private_key) {
+        Ok(registry) => registry,
+        Err(_) => return java_string(&mut env, "Gateway private key is invalid."),
+    };
+    for peer in &parsed.peers {
+        if validation_registry.add_peer(&peer.public_key, &peer.assigned_address).is_err() {
+            return java_string(&mut env, "One or more gateway peer assignments are invalid.");
+        }
     }
 
     let instance = unsafe { &*(handle as usize as *mut Handle) };
@@ -134,24 +127,21 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         (config, shutdown_rx)
     };
 
-    let router_options = libwgslirpy::router::Opts {
-        dns_addr: config.dns_addr,
-        pingable: config.pingable,
-        mtu: config.mtu,
-        tcp_buffer_size: config.tcp_buffer_size,
-        incoming_udp: config.incoming_udp.into_iter().map(Into::into).collect(),
-        incoming_tcp: config.incoming_tcp.into_iter().map(Into::into).collect(),
+    let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
+        Ok(registry) => registry,
+        Err(_) => {
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            return java_string(&mut env, "Gateway private key is invalid.");
+        }
     };
-    let wireguard_options = libwgslirpy::wg::Opts {
-        private_key: libwgslirpy::parsebase64_32(&config.private_key).unwrap().into(),
-        peer_key: libwgslirpy::parsebase64_32(&config.peer_key).unwrap().into(),
-        peer_endpoint: config.peer_endpoint,
-        keepalive_interval: config.keepalive_interval,
-        bind_ip_port: config.bind_ip_port,
-    };
+    for peer in config.peers {
+        if registry.add_peer(&peer.public_key, &peer.assigned_address).is_err() {
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            return java_string(&mut env, "Gateway peer configuration could not be loaded.");
+        }
+    }
 
-    // Blocking JNI method: call from a dedicated worker thread, never the UI.
-    // wgslirpy currently supports exactly one peer per engine instance.
+    // Blocking JNI method: called only from the dedicated foreground-service worker.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -176,35 +166,26 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         tracing::subscriber::set_default(tracing_subscriber::registry().with(android_layer))
     };
 
-    // Host-side unit tests do not link Android's liblog. Android builds use
-    // the platform logger above; non-Android targets use a plain registry.
     #[cfg(not(target_os = "android"))]
     let _subscriber_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
-    let result = runtime.block_on(async move {
-        let task = tokio::spawn(libwgslirpy::run(
-            wireguard_options,
-            router_options,
-            config.transmit_queue_capacity,
-        ));
-        tokio::select! {
-            joined = task => match joined {
-                Ok(Ok(())) => "Gateway engine stopped unexpectedly.".to_owned(),
-                Ok(Err(error)) => {
-                    error!("Gateway engine failed: {error}");
-                    "Gateway engine failed. Check protected diagnostics.".to_owned()
-                }
-                Err(_) => "Gateway engine task failed.".to_owned(),
-            },
-            _ = shutdown_rx => {
-                info!("Gateway engine shutdown requested.");
-                String::new()
-            }
-        }
-    });
+    let result = runtime.block_on(udp_listener::run_udp_listener(
+        config.bind_ip_port,
+        registry,
+        shutdown_rx,
+    ));
 
     if let Ok(mut state) = instance.lock() { state.shutdown = None; }
-    if result.is_empty() { null_mut() } else { java_string(&mut env, &result) }
+    match result {
+        Ok(()) => {
+            info!("Shared WireGuard UDP listener stopped.");
+            null_mut()
+        }
+        Err(error_value) => {
+            error!("Shared WireGuard UDP listener failed: {error_value}");
+            java_string(&mut env, "Gateway UDP listener failed. Check protected diagnostics.")
+        }
+    }
 }
 
 #[no_mangle]
