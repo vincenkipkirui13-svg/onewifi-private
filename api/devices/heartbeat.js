@@ -38,14 +38,11 @@ export default async function handler(req, res) {
 
     const current = updated[0];
     if (current.is_home_gateway) {
-      const endpointHost = String(body.endpointHost || '').trim();
-      const endpointPort = Number(body.endpointPort);
-      const transportReady = body.transportReady === true &&
-        /^[A-Za-z0-9.-]{1,253}$/.test(endpointHost) &&
-        Number.isInteger(endpointPort) && endpointPort >= 1 && endpointPort <= 65535;
-      const endpointMetadata = JSON.stringify(transportReady
-        ? { endpointHost, endpointPort, transportReady: true }
-        : { transportReady: false });
+      // A device heartbeat is not proof that an inbound UDP endpoint is
+      // reachable. Never trust a client-supplied transportReady assertion.
+      // Endpoint metadata may be promoted only by a future server-verified
+      // reachability challenge or authenticated relay registration.
+      const endpointMetadata = JSON.stringify({ transportReady: false });
       await sql`
         INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
         VALUES (${device.owner_id}, ${device.id}::uuid, 'online', ${endpointMetadata}::jsonb, now(), now())
