@@ -9,15 +9,32 @@
         android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-        </activity>
 
-        <!-- The WireGuard tunnel library contributes its own protected VpnService
-             declaration. Do not redeclare it here: manifest merging must preserve
-             the library's non-exported service and BIND_VPN_SERVICE protection. -->
+            <!-- HTTPS invitations. Verification still requires the separately
+                 shared password inside the app; no password belongs in the URL. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:scheme="https"
+                    android:host="onewifi-private-v-5b81.vercel.app"
+                    android:pathPrefix="/" />
+            </intent-filter>
+
+            <!-- Optional private scheme for future in-app QR/development flows. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="onewifi" android:host="join" />
+            </intent-filter>
+        </activity>
     </application>
 </manifest>
