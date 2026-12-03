@@ -18,7 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Configuration is passed in memory from the foreground Activity; it is never
  * placed in an Intent extra, persisted, or logged because it contains a private key.
- * No caller currently supplies a production peer configuration.
+ * The native UDP listener is experimental; no caller currently starts it with a
+ * verified multi-peer configuration, and no inner traffic is forwarded yet.
  */
 internal class GatewayForegroundService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
