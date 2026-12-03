@@ -24,7 +24,7 @@ export default async function handler(req, res) {
     const rows = await sql`
       UPDATE registered_devices
       SET is_home_gateway = true
-      WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status <> 'revoked'
+      WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status = 'active'
       RETURNING id, device_name, status, is_home_gateway
     `;
     if (!rows.length) return json(res, 404, { error: 'Device was not found or has been revoked.' });
