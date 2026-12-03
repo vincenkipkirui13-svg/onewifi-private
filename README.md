@@ -55,3 +55,25 @@ Production build:
 ```bash
 npm run build
 ```
+
+
+## Android application foundation
+
+The native Android project is in `android/` and uses Kotlin, Jetpack Compose, and Android's `VpnService` consent flow.
+
+Current Android foundation:
+- Native Home Mode and Remote Mode screens.
+- Android VPN permission request and permission-state display.
+- VPN service declaration registered with Android.
+- A fail-closed service placeholder that stops if started; it does not create a tunnel or route packets.
+- GitHub Actions build workflow for the Android debug APK.
+
+Build from the repository root on a machine with JDK 17, Android SDK platform 35, and Gradle 8.9:
+
+```bash
+gradle -p android :app:assembleDebug
+```
+
+The debug APK is produced at `android/app/build/outputs/apk/debug/app-debug.apk`.
+
+**Not implemented yet:** WireGuard tunnel engine, gateway packet forwarding, remote peer connection, relay fallback, persistent background operation, and real public-IP egress verification. Android VPN permission alone does not mean the phone is acting as a gateway. Do not use this foundation build as a working VPN.
