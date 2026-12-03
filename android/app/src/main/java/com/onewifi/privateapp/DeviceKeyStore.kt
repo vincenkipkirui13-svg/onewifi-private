@@ -38,6 +38,35 @@ class DeviceKeyStore(context: Context) {
         return privateKey
     }
 
+    @Synchronized
+    fun saveDeviceCredential(token: String) {
+        require(token.length in 40..128) { "Device credential is invalid." }
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey())
+        val ciphertext = cipher.doFinal(token.toByteArray(Charsets.UTF_8))
+        val payload = Base64.encodeToString(ciphertext, Base64.NO_WRAP)
+        val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
+        check(preferences.edit()
+            .putString(DEVICE_TOKEN_CIPHERTEXT, payload)
+            .putString(DEVICE_TOKEN_IV, iv)
+            .commit()) { "Could not securely save this device's access credential." }
+    }
+
+    @Synchronized
+    fun getDeviceCredential(): String? {
+        val ciphertext = preferences.getString(DEVICE_TOKEN_CIPHERTEXT, null) ?: return null
+        val ivText = preferences.getString(DEVICE_TOKEN_IV, null)
+            ?: error("Stored device credential is incomplete.")
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            getOrCreateAesKey(),
+            GCMParameterSpec(GCM_TAG_BITS, Base64.decode(ivText, Base64.NO_WRAP))
+        )
+        return cipher.doFinal(Base64.decode(ciphertext, Base64.NO_WRAP))
+            .toString(Charsets.UTF_8)
+    }
+
     private fun persistPrivateKey(privateKey: String) {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateAesKey())
@@ -86,6 +115,8 @@ class DeviceKeyStore(context: Context) {
         private const val PREFERENCES = "onewifi_device_identity"
         private const val ENCRYPTED_PRIVATE_KEY = "wireguard_private_key_ciphertext"
         private const val IV = "wireguard_private_key_iv"
+        private const val DEVICE_TOKEN_CIPHERTEXT = "device_credential_ciphertext"
+        private const val DEVICE_TOKEN_IV = "device_credential_iv"
         private const val KEY_ALIAS = "onewifi_wireguard_identity_aes"
         private const val ANDROID_KEYSTORE = "AndroidKeyStore"
         private const val TRANSFORMATION = "AES/GCM/NoPadding"
