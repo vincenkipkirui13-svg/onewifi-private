@@ -20,7 +20,7 @@ export default async function handler(req, res) {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     let code = String(body.code || '').trim().toUpperCase();
     if (code.includes('/')) {
-      try { const url = new URL(code); code = url.searchParams.get('code') || ''; } catch {}
+      try { const url = new URL(code); const hashQuery = url.hash.includes('?') ? url.hash.split('?').slice(1).join('?') : ''; code = url.searchParams.get('code') || new URLSearchParams(hashQuery).get('code') || ''; } catch {}
     }
     const password = String(body.password || '');
     if (!code || !password || code.length > 128 || password.length > 128) return json(res, 400, { error: 'Enter a valid invitation code and password.' });
