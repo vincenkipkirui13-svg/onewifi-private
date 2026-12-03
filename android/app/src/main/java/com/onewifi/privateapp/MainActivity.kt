@@ -1,6 +1,8 @@
 package com.onewifi.privateapp
 
 import android.app.Activity
+import android.content.Intent
+import android.net.Uri
 import android.net.VpnService
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -22,25 +24,37 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private enum class AppMode { HOME, REMOTE }
+
+private const val ONEWIFI_SERVICE_URL = "https://onewifi-private-v-5b81.vercel.app"
 
 class MainActivity : ComponentActivity() {
     private var permissionGranted by mutableStateOf(false)
     private var permissionMessage by mutableStateOf(
         "VPN permission has not been requested on this phone."
     )
+    private var invitationCode by mutableStateOf("")
+    private var joinMessage by mutableStateOf("")
+    private var joining by mutableStateOf(false)
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -59,14 +73,42 @@ class MainActivity : ComponentActivity() {
         if (permissionGranted) {
             permissionMessage = "VPN permission is already granted. No tunnel is running yet."
         }
+        acceptInvitationIntent(intent)
         setContent {
             MaterialTheme {
                 OnewifiScreen(
                     permissionGranted = permissionGranted,
                     permissionMessage = permissionMessage,
-                    onRequestVpnPermission = ::requestVpnPermission
+                    invitationCode = invitationCode,
+                    joinMessage = joinMessage,
+                    joining = joining,
+                    onRequestVpnPermission = ::requestVpnPermission,
+                    onJoinNetwork = ::joinNetwork
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        acceptInvitationIntent(intent)
+    }
+
+    private fun acceptInvitationIntent(intent: Intent?) {
+        val uri = intent?.data ?: return
+        val directCode = uri.getQueryParameter("code")
+        val fragment = uri.fragment.orEmpty()
+        val fragmentQuery = fragment.substringAfter('?', "")
+        val fragmentCode = if (fragmentQuery.isNotBlank()) {
+            Uri.parse("https://onewifi.invalid/?$fragmentQuery").getQueryParameter("code")
+        } else null
+        val code = directCode ?: fragmentCode
+        if (!code.isNullOrBlank()) {
+            invitationCode = code.take(128)
+            joinMessage = "Invitation link received. Enter the password shared separately by the network owner."
+        } else {
+            joinMessage = "This link does not contain a valid ONEWIFI invitation code."
         }
     }
 
@@ -79,15 +121,55 @@ class MainActivity : ComponentActivity() {
             vpnPermissionLauncher.launch(consentIntent)
         }
     }
+
+    private fun joinNetwork(code: String, password: String, deviceName: String) {
+        if (joining) return
+        joining = true
+        joinMessage = "Verifying invitation securely…"
+        lifecycleScope.launch {
+            try {
+                val token = InvitationApi().verifyInvitation(
+                    ONEWIFI_SERVICE_URL,
+                    code,
+                    password
+                )
+                val publicKey = withContext(Dispatchers.IO) {
+                    DeviceKeyStore(this@MainActivity).getOrCreatePublicKey()
+                }
+                val result = EnrollmentApi().registerDevice(
+                    ONEWIFI_SERVICE_URL,
+                    token,
+                    deviceName,
+                    publicKey
+                )
+                joinMessage = "Device registered as ${result.status}. Your private key stayed on this phone. The VPN is not active yet."
+                invitationCode = ""
+            } catch (error: Exception) {
+                joinMessage = error.message ?: "Could not join the family network. Please try again."
+            } finally {
+                joining = false
+            }
+        }
+    }
 }
 
 @Composable
 private fun OnewifiScreen(
     permissionGranted: Boolean,
     permissionMessage: String,
-    onRequestVpnPermission: () -> Unit
+    invitationCode: String,
+    joinMessage: String,
+    joining: Boolean,
+    onRequestVpnPermission: () -> Unit,
+    onJoinNetwork: (String, String, String) -> Unit
 ) {
-    var mode by remember { mutableStateOf(AppMode.HOME) }
+    var mode by remember { mutableStateOf(if (invitationCode.isNotBlank()) AppMode.REMOTE else AppMode.HOME) }
+    LaunchedEffect(invitationCode) {
+        if (invitationCode.isNotBlank()) mode = AppMode.REMOTE
+    }
+    var code by remember(invitationCode) { mutableStateOf(invitationCode) }
+    var password by remember { mutableStateOf("") }
+    var deviceName by remember { mutableStateOf("My Android phone") }
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -106,11 +188,7 @@ private fun OnewifiScreen(
                 fontWeight = FontWeight.Bold,
                 color = MaterialTheme.colorScheme.primary
             )
-            Text(
-                text = "Private",
-                fontSize = 30.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Text(text = "Private", fontSize = 30.sp, fontWeight = FontWeight.Bold)
             Text(
                 text = "One connection. Wherever life takes you.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -147,7 +225,7 @@ private fun OnewifiScreen(
                         fontSize = 18.sp
                     )
                     Text(
-                        text = "This is the Android foundation build. It does not yet share this phone's internet or connect remote devices."
+                        text = "This build can securely register an invited device. It does not yet share this phone's internet or connect a remote tunnel."
                     )
                 }
             }
@@ -156,11 +234,48 @@ private fun OnewifiScreen(
                 Text("Home gateway setup", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 StepCard("1. Stay on home WiFi", "Keep this Android phone connected to your home router and power.")
                 StepCard("2. Allow VPN permission", "Android requires your approval before an app can create a VPN connection.")
-                StepCard("3. Keep the gateway safe", "The real tunnel, device authentication and traffic forwarding are still being built.")
+                StepCard("3. Keep the gateway safe", "The home-side tunnel server and traffic forwarding are still being built.")
             } else {
                 Text("Join a family network", fontSize = 20.sp, fontWeight = FontWeight.Bold)
-                StepCard("Invitation linking comes next", "The dashboard currently creates invitation links and QR codes. Native app linking will be connected in a later step.")
-                StepCard("Internet is required first", "A remote phone needs an existing internet connection before it can reach the home gateway.")
+                StepCard("1. Open your invitation", "Tap the secure invitation link or scan its QR code. The invitation code will appear below.")
+                StepCard("2. Enter the separate password", "Ask the network owner for the password. It is never included in the link or QR code.")
+                OutlinedTextField(
+                    value = code,
+                    onValueChange = { code = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Invitation code") },
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Invitation password") },
+                    visualTransformation = PasswordVisualTransformation(),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = deviceName,
+                    onValueChange = { deviceName = it.take(64) },
+                    modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Name this device") },
+                    singleLine = true
+                )
+                Button(
+                    onClick = { onJoinNetwork(code.trim(), password, deviceName.trim()) },
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !joining && code.isNotBlank() && password.isNotBlank() && deviceName.isNotBlank()
+                ) {
+                    Text(if (joining) "Verifying and registering…" else "Verify invitation & register device")
+                }
+                if (joinMessage.isNotBlank()) {
+                    Text(joinMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Text(
+                    text = "Registration creates this phone's WireGuard identity locally and sends only its public key. This does not activate the VPN.",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontSize = 13.sp
+                )
             }
 
             Button(
@@ -182,7 +297,7 @@ private fun OnewifiScreen(
                 color = MaterialTheme.colorScheme.error
             )
             Text(
-                text = "ONEWIFI Private · Android foundation 0.1.0",
+                text = "ONEWIFI Private · Android foundation 0.2.0",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
