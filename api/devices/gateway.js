@@ -19,6 +19,12 @@ export default async function handler(req, res) {
     const sql = neon(process.env.DATABASE_URL);
     const target = await sql`SELECT id FROM registered_devices WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status = 'active' LIMIT 1`;
     if (!target.length) return json(res, 404, { error: 'Device was not found or has been revoked.' });
+    // Retire any peer assignments tied to the previous gateway before switching.
+    const previous = await sql`SELECT id FROM registered_devices WHERE owner_id = 'primary-owner' AND is_home_gateway = true AND id <> ${id}::uuid`;
+    if (previous.length) {
+      await sql`UPDATE wireguard_peer_assignments SET status = 'revoked', updated_at = now() WHERE gateway_device_id = ${previous[0].id}::uuid AND status <> 'revoked'`;
+      await sql`UPDATE gateway_status SET status = 'offline', updated_at = now() WHERE device_id = ${previous[0].id}::uuid`;
+    }
     // Clear the old selection before setting the new one to respect the one-gateway unique index.
     await sql`UPDATE registered_devices SET is_home_gateway = false WHERE owner_id = 'primary-owner' AND is_home_gateway = true`;
     const rows = await sql`
