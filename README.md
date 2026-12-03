@@ -122,3 +122,5 @@ The next transport prototype is being evaluated separately from the existing Wir
 A userspace candidate, `wgslirpy` (with the `wgserve` Android JNI example), can accept WireGuard traffic and proxy TCP/UDP through ordinary host sockets without root. It is an older, limited-scope project and documents one peer per instance, so it is only a one-peer proof-of-concept candidate. It is not yet approved for production or multi-device use.
 
 See [docs/ANDROID_GATEWAY_FEASIBILITY.md](docs/ANDROID_GATEWAY_FEASIBILITY.md) for the decision, risks, proof gates, and fail-closed requirements. Until those gates pass, ONEWIFI must continue to show the gateway/VPN as not ready and must not acknowledge peer installation.
+
+The isolated Android arm64 native proof-of-concept now has a Rust/JNI crate under `android/gateway-native` and a guarded Kotlin bridge. CI cross-compiles it into the debug APK. This is not yet connected to a foreground service or the Home Mode controls, and it does not enable VPN traffic. The one-peer limitation and all remaining validation gates are documented in the feasibility note.
