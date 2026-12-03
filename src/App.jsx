@@ -132,6 +132,26 @@ export default function App() {
     }
   }
 
+  async function approveDevice(deviceId) {
+    setDeviceAction(deviceId);
+    setMessage('');
+    try {
+      const response = await fetch('/api/devices/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ownerKey },
+        body: JSON.stringify({ deviceId })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not approve this device.');
+      await loadDevices();
+      setMessage('Device approved. It can now send authenticated heartbeats; VPN access is still inactive.');
+    } catch (error) {
+      setMessage(error.message || 'Could not approve this device.');
+    } finally {
+      setDeviceAction('');
+    }
+  }
+
   async function selectGateway(deviceId) {
     setDeviceAction(deviceId);
     setMessage('');
@@ -205,6 +225,7 @@ export default function App() {
           <div className="devices-heading"><div><h2>Family devices</h2><p>Manage registered devices and choose which phone is intended to be your home gateway.</p></div><span className="device-count">{devices.length} DEVICE{devices.length===1?'':'S'}</span></div>
           <form className="device-access-form" onSubmit={loadDevices}><div className="input-wrap"><LockKeyhole size={17}/><input type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter owner access key to manage devices" required/></div><button className="secondary-button" type="submit" disabled={devicesLoading}><RefreshCw size={14}/>{devicesLoading?'Loading…':'Load devices'}</button></form>
           {devices.length>0 ? <div className="device-list">{devices.map(device=><article className="device-row" key={device.id}><div className="device-avatar"><Smartphone size={19}/></div><div className="device-main"><strong>{device.device_name}</strong><small>{device.device_type} · Added {new Date(device.created_at).toLocaleDateString()}</small><div className="device-tags"><span className={'device-status '+String(device.status).toLowerCase()}>{device.status}</span>{device.is_home_gateway&&<span className="gateway-tag"><Crown size={11}/> Home gateway selected</span>}
+                {device.connection_status&&<span className={'device-status '+(device.connection_status==='online'?'active':'')}>{device.connection_status}</span>}
                 {device.connection_status&&<span className={'device-status '+(device.connection_status==='online'?'active':'')}>{device.connection_status}</span>}</div></div><div className="device-actions">{device.status!=='revoked'&&<>{device.status==='pending'&&<button className="device-action-button" onClick={()=>approveDevice(device.id)} disabled={!!deviceAction}><Check size={13}/> Approve</button>}{device.status==='active'&&!device.is_home_gateway&&<button className="device-action-button" onClick={()=>selectGateway(device.id)} disabled={!!deviceAction}><Crown size={13}/> Select gateway</button>}<button className="device-action-button danger" onClick={()=>revokeDevice(device.id)} disabled={!!deviceAction}><Trash2 size={13}/> Revoke</button></>}</div></article>)}</div> : <div className="devices-empty"><Smartphone size={24}/><strong>No devices loaded</strong><span>Enter your owner key and load the registered device list.</span></div>}
           {message&&<div className="inline-notice"><Info size={16}/>{message}</div>}
           <div className="device-footnote"><Info size={14}/> Selecting a home gateway only records your choice. The Android gateway service and VPN tunnel still need to be installed and tested.</div>
