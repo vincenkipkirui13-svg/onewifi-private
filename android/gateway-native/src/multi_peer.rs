@@ -274,7 +274,7 @@ mod tests {
             None,
             7,
             None,
-        );
+        ).unwrap();
         let mut initiation = [0u8; 256];
         let request = match remote.format_handshake_initiation(&mut initiation, false) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
