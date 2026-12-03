@@ -7,6 +7,8 @@ use std::sync::Mutex;
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
+pub mod multi_peer;
+
 struct GatewayInstance {
     config: Option<GatewayConfig>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
