@@ -19,7 +19,6 @@ serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.31", features = ["rt", "sync", "macros", "net", "time"] }
 toml = "0.7"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
-tracing-android = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
 
 [profile.release]
@@ -31,3 +30,6 @@ debug-assertions = false
 codegen-units = 1
 incremental = false
 panic = "abort"
+
+[target.'cfg(target_os = "android")'.dependencies]
+tracing-android = "0.2"
