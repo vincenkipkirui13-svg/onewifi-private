@@ -95,3 +95,14 @@ The development branch now includes device-bound API credentials and gateway pre
 - The additive schema migration is migrations/002_device_credentials.sql.
 
 **Important limitations:** foreground heartbeat is not yet a persistent background service. A device may show offline when Android stops the app or the process is killed. The home phone does not yet publish a live WireGuard server endpoint, install remote peers, or forward packets. No peer configuration is issued until those prerequisites can be authenticated and verified. No VPN or internet sharing is active.
+
+
+### Peer provisioning control plane
+
+- Migration 003 adds a per-device WireGuard peer assignment queue with unique client assignment and gateway-address constraints.
+- An approved remote device can request an assignment only while the selected home gateway is recently online. The backend reserves a private tunnel address and queues the remote device's public key for the home gateway.
+- The authenticated home gateway can retrieve pending peer records and acknowledge installation. A remote device can retrieve peer parameters only after the gateway acknowledges installation and reports a validated endpoint host/port with transport readiness.
+- Peer responses contain only the gateway public key, endpoint, client tunnel address, and allowed routes. A client private key is never generated or returned by the server.
+- Changing or revoking a gateway retires associated peer assignments. Revoking a remote device also retires its assignment.
+
+The Android home-gateway WireGuard server, background peer polling/installation, and endpoint discovery are not implemented yet. The API intentionally returns a not-ready response until the home gateway reports a real endpoint and acknowledges installation. The current app does not report transport readiness, so this control plane cannot activate a tunnel by itself.
