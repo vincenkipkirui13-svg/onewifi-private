@@ -27,7 +27,7 @@ struct PeerSession {
 #[derive(Debug, PartialEq, Eq)]
 pub enum GatewayPacketResult {
     /// An encrypted WireGuard datagram to send back through the shared UDP socket.
-    SendToNetwork(Vec<u8>),
+    SendToNetwork(Vec<Vec<u8>>),
     /// An authenticated inner IPv4 packet. It is NOT forwarded to the internet yet.
     DecapsulatedIpv4 { packet: Vec<u8>, destination: Ipv4Addr },
     /// An authenticated inner IPv6 packet. It is NOT forwarded to the internet yet.
@@ -177,7 +177,18 @@ impl MultiPeerSessionRegistry {
                 TunnResult::Done => return GatewayPacketResult::Accepted,
                 TunnResult::Err(_) => continue,
                 TunnResult::WriteToNetwork(packet) => {
-                    return GatewayPacketResult::SendToNetwork(packet.to_vec());
+                    let mut packets = vec![packet.to_vec()];
+                    loop {
+                        match peer._tunnel.decapsulate(None, &[], &mut output) {
+                            TunnResult::WriteToNetwork(queued) => packets.push(queued.to_vec()),
+                            TunnResult::Done => break,
+                            TunnResult::Err(_) => return GatewayPacketResult::Dropped,
+                            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                                return GatewayPacketResult::Dropped;
+                            }
+                        }
+                    }
+                    return GatewayPacketResult::SendToNetwork(packets);
                 }
                 TunnResult::WriteToTunnelV4(packet, destination) => {
                     if destination != peer.assigned_ip {
