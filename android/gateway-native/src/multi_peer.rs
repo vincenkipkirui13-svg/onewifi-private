@@ -223,6 +223,34 @@ impl MultiPeerSessionRegistry {
         self.peers.get(peer_public_key_base64).and_then(|peer| peer.endpoint)
     }
 
+    /// Advance WireGuard timers and collect encrypted packets for known endpoints.
+    pub fn poll_timers(&mut self) -> Vec<(SocketAddr, Vec<u8>)> {
+        let mut outgoing = Vec::new();
+        for peer in self.peers.values_mut() {
+            let Some(endpoint) = peer.endpoint else { continue };
+            let mut output = vec![0u8; 65_535];
+            match peer._tunnel.update_timers(&mut output) {
+                TunnResult::WriteToNetwork(packet) => {
+                    outgoing.push((endpoint, packet.to_vec()));
+                    loop {
+                        match peer._tunnel.decapsulate(None, &[], &mut output) {
+                            TunnResult::WriteToNetwork(queued) => {
+                                outgoing.push((endpoint, queued.to_vec()));
+                            }
+                            TunnResult::Done | TunnResult::Err(_) => break,
+                            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => break,
+                        }
+                    }
+                }
+                TunnResult::Done
+                | TunnResult::Err(_)
+                | TunnResult::WriteToTunnelV4(_, _)
+                | TunnResult::WriteToTunnelV6(_, _) => {}
+            }
+        }
+        outgoing
+    }
+
     pub fn peer_count(&self) -> usize {
         self.peers.len()
     }
