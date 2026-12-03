@@ -1,8 +1,9 @@
-use jni::objects::{JClass, JString};
+use jni::objects::{JObject, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use std::net::{IpAddr, SocketAddr};
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
@@ -11,17 +12,9 @@ struct GatewayInstance {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
 }
 
-impl GatewayInstance {
-    fn new() -> Self {
-        Self { config: None, shutdown: None }
-    }
-}
-
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GatewayConfig {
-    #[serde(default)]
-    debug: bool,
     private_key: String,
     peer_key: String,
     peer_endpoint: Option<SocketAddr>,
@@ -56,32 +49,23 @@ fn java_string(env: &mut JNIEnv, message: &str) -> jstring {
     env.new_string(message).map(|s| s.into_raw()).unwrap_or(null_mut())
 }
 
+type Handle = Mutex<GatewayInstance>;
+
 #[no_mangle]
-pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_create(
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCreate(
     _env: JNIEnv,
-    _class: JClass,
+    _this: JObject,
 ) -> jlong {
-    Box::into_raw(Box::new(GatewayInstance::new())) as usize as jlong
+    Box::into_raw(Box::new(Mutex::new(GatewayInstance {
+        config: None,
+        shutdown: None,
+    }))) as usize as jlong
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_destroy(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) {
-    if handle == 0 { return; }
-    let mut instance = unsafe { Box::from_raw(handle as usize as *mut GatewayInstance) };
-    if let Some(shutdown) = instance.shutdown.take() {
-        let _ = shutdown.send(());
-    }
-    drop(instance);
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_setConfig(
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSetConfig(
     mut env: JNIEnv,
-    _class: JClass,
+    _this: JObject,
     handle: jlong,
     input: JString,
 ) -> jstring {
@@ -90,7 +74,6 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_setConfig
         Ok(value) => value.into(),
         Err(_) => return java_string(&mut env, "Could not read gateway configuration."),
     };
-
     let parsed = match toml::from_str::<GatewayConfig>(&raw) {
         Ok(config) => config,
         Err(_) => return java_string(&mut env, "Gateway configuration is invalid."),
@@ -100,48 +83,48 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_setConfig
         || libwgslirpy::parsebase64_32(&parsed.private_key).is_err()
         || parsed.mtu < 576
         || parsed.mtu > 1420
+        || parsed.tcp_buffer_size == 0
         || parsed.transmit_queue_capacity == 0
     {
         return java_string(&mut env, "Gateway key or transport settings are invalid.");
     }
 
-    let instance = unsafe { &mut *(handle as usize as *mut GatewayInstance) };
-    if instance.shutdown.is_some() {
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let mut state = match instance.lock() {
+        Ok(state) => state,
+        Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+    };
+    if state.shutdown.is_some() {
         return java_string(&mut env, "Stop the gateway before changing its configuration.");
     }
-    instance.config = Some(parsed);
+    state.config = Some(parsed);
     null_mut()
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_run(
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun(
     mut env: JNIEnv,
-    _class: JClass,
+    _this: JObject,
     handle: jlong,
 ) -> jstring {
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
-    let instance = unsafe { &mut *(handle as usize as *mut GatewayInstance) };
-    let Some(config) = instance.config.take() else {
-        return java_string(&mut env, "Configure the gateway before starting it.");
-    };
-    if instance.shutdown.is_some() {
-        return java_string(&mut env, "Gateway engine is already running.");
-    }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
-    instance.shutdown = Some(shutdown_tx);
-
-    let tracing_subscriber = tracing_subscriber::registry();
-    let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
-        Ok(layer) => layer,
-        Err(_) => {
-            instance.shutdown = None;
-            return java_string(&mut env, "Could not initialize native gateway logging.");
+    let (config, shutdown_rx) = {
+        let mut state = match instance.lock() {
+            Ok(state) => state,
+            Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+        };
+        let Some(config) = state.config.take() else {
+            return java_string(&mut env, "Configure the gateway before starting it.");
+        };
+        if state.shutdown.is_some() {
+            return java_string(&mut env, "Gateway engine is already running.");
         }
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        state.shutdown = Some(shutdown_tx);
+        (config, shutdown_rx)
     };
-    let _subscriber = tracing::subscriber::set_default(
-        tracing_subscriber.with(android_layer)
-    );
 
     let router_options = libwgslirpy::router::Opts {
         dns_addr: config.dns_addr,
@@ -159,8 +142,8 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_run(
         bind_ip_port: config.bind_ip_port,
     };
 
-    // The caller must run this blocking JNI method on a dedicated worker thread.
-    // This proof of concept supports one peer per engine instance only.
+    // Blocking JNI method: call from a dedicated worker thread, never the UI.
+    // wgslirpy currently supports exactly one peer per engine instance.
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -168,10 +151,20 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_run(
     {
         Ok(runtime) => runtime,
         Err(_) => {
-            instance.shutdown = None;
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
             return java_string(&mut env, "Could not create the native gateway runtime.");
         }
     };
+
+    let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
+        Ok(layer) => layer,
+        Err(_) => {
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            return java_string(&mut env, "Could not initialize native gateway logging.");
+        }
+    };
+    let subscriber = tracing_subscriber::registry().with(android_layer);
+    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
 
     let result = runtime.block_on(async move {
         let task = tokio::spawn(libwgslirpy::run(
@@ -184,7 +177,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_run(
                 Ok(Ok(())) => "Gateway engine stopped unexpectedly.".to_owned(),
                 Ok(Err(error)) => {
                     error!("Gateway engine failed: {error}");
-                    "Gateway engine failed. Check the protected diagnostic log.".to_owned()
+                    "Gateway engine failed. Check protected diagnostics.".to_owned()
                 }
                 Err(_) => "Gateway engine task failed.".to_owned(),
             },
@@ -195,6 +188,41 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_run(
         }
     });
 
-    instance.shutdown = None;
+    if let Ok(mut state) = instance.lock() { state.shutdown = None; }
     if result.is_empty() { null_mut() } else { java_string(&mut env, &result) }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeStop(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let mut state = match instance.lock() {
+        Ok(state) => state,
+        Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+    };
+    if let Some(shutdown) = state.shutdown.take() {
+        let _ = shutdown.send(());
+    }
+    null_mut()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeDestroy(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) {
+    if handle == 0 { return; }
+    // Kotlin must call this only after nativeRun() has returned.
+    let boxed = unsafe { Box::from_raw(handle as usize as *mut Handle) };
+    if let Ok(mut state) = boxed.lock() {
+        if let Some(shutdown) = state.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+    drop(boxed);
 }
