@@ -29,14 +29,14 @@ The current ONEWIFI `GoBackend` dependency is the official WireGuard Android cli
 An isolated Android arm64 Rust/JNI proof-of-concept crate now exists at `android/gateway-native`, using the published `libwgslirpy` library. A narrow Kotlin bridge exposes create/configure/run/stop/destroy operations. The Android CI workflow cross-compiles the native library for arm64 and packages it into the debug APK.
 
 This is engine scaffolding only:
-- The app does not start the native gateway automatically.
-- No foreground gateway service or owner start/stop UI is connected yet.
+- The app does not start the native gateway automatically. The service is explicitly started only when a validated configuration is supplied; no such end-user flow is wired yet.
+- A private, non-exported Android foreground service now owns the experimental native engine lifecycle. It requires an in-memory configuration supplied by a visible in-process caller; no configuration is persisted or placed in an Intent. No production caller currently supplies a peer configuration, so the service cannot yet be started by normal app UI.
 - No real endpoint discovery, NAT traversal, or relay is implemented.
 - No peer installation acknowledgement is sent.
 - The native engine supports one peer per instance, not a multi-peer server.
 - No real-device traffic, DNS, sleep/wake, or egress test has passed yet.
 
-The bridge must run its blocking native call off the UI thread. Its configuration contains a private key and must never be logged or sent to the coordination backend. Destroy the native handle only after the blocking run call has returned.
+The foreground service declares the Android 14+ connected-device service type and required permissions. It owns the blocking native call on a dedicated worker thread and shows a persistent notification. Stop requests are retained across the native startup race. The bridge must run its blocking native call off the UI thread. Its configuration contains a private key and must never be logged or sent to the coordination backend. Destroy the native handle only after the blocking run call has returned.
 
 ## Decision
 
