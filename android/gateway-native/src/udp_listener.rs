@@ -80,22 +80,10 @@ mod tests {
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
 
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let listener = tokio::spawn(run_udp_listener(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            registry,
-            shutdown_rx,
-        ));
-
-        // Discover the ephemeral listener port by retrying a UDP handshake to
-        // the reserved test port is not possible, so bind a known free port first.
-        // The listener's successful response below proves it has bound and is live.
+        // Reserve a local port, then hand it to the listener for this test.
         let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let address = reservation.local_addr().unwrap();
         drop(reservation);
-        // Restart on the known address to avoid relying on an unobservable port.
-        let _ = shutdown_tx.send(());
-        assert!(listener.await.unwrap().is_ok());
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let listener = tokio::spawn(run_udp_listener(address, {
