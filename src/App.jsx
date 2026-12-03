@@ -64,7 +64,7 @@ export default function App() {
     try {
       let code = joinCode.trim();
       if (code.includes('/')) {
-        try { code = new URL(code).searchParams.get('code') || code; } catch {}
+        try { const url = new URL(code); const hashQuery = url.hash.includes('?') ? url.hash.split('?').slice(1).join('?') : ''; code = url.searchParams.get('code') || new URLSearchParams(hashQuery).get('code') || code; } catch {}
       }
       const response = await fetch('/api/invitations/verify', {
         method: 'POST',
