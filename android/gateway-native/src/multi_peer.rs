@@ -5,7 +5,7 @@
 //! peer sessions and enforce unique tunnel-address ownership.
 
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{Ipv4Addr, SocketAddr};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -21,13 +21,14 @@ struct PeerSession {
     assigned_ip: Ipv4Addr,
     _public_key: PublicKey,
     index: u32,
+    endpoint: Option<SocketAddr>,
 }
 
 /// An owned result from the gateway packet processor.
 #[derive(Debug, PartialEq, Eq)]
 pub enum GatewayPacketResult {
     /// An encrypted WireGuard datagram to send back through the shared UDP socket.
-    SendToNetwork(Vec<Vec<u8>>),
+    SendToNetwork { peer_public_key: String, endpoint: SocketAddr, packets: Vec<Vec<u8>> },
     /// An authenticated inner IPv4 packet. It is NOT forwarded to the internet yet.
     DecapsulatedIpv4 { packet: Vec<u8>, destination: Ipv4Addr },
     /// An authenticated inner IPv6 packet. It is NOT forwarded to the internet yet.
@@ -39,8 +40,8 @@ pub enum GatewayPacketResult {
 }
 
 /// Owns one gateway identity and multiple independent WireGuard peer sessions.
-/// Packet I/O, endpoint tracking, and TCP/UDP forwarding are intentionally
-/// outside this first registry-only milestone.
+/// Packet I/O is handled by the shared UDP listener. Endpoint tracking is
+/// updated only after BoringTun accepts a handshake or authenticated data packet.
 pub struct MultiPeerSessionRegistry {
     gateway_private_key: StaticSecret,
     peers: HashMap<String, PeerSession>,
@@ -114,7 +115,7 @@ impl MultiPeerSessionRegistry {
         self.peer_by_index.insert(peer_index, peer_public_key_base64.to_string());
         self.peers.insert(
             peer_public_key_base64.to_string(),
-            PeerSession { _tunnel: tunnel, assigned_ip: ip, _public_key: public_key, index: peer_index },
+            PeerSession { _tunnel: tunnel, assigned_ip: ip, _public_key: public_key, index: peer_index, endpoint: None },
         );
         Ok(())
     }
@@ -151,7 +152,7 @@ impl MultiPeerSessionRegistry {
     /// ownership, rate limiting, timers and forwarding are separate milestones.
     pub fn process_datagram(
         &mut self,
-        source_ip: IpAddr,
+        source: SocketAddr,
         datagram: &[u8],
     ) -> GatewayPacketResult {
         let receiver_index = match Self::receiver_index_hint(datagram) {
@@ -172,11 +173,12 @@ impl MultiPeerSessionRegistry {
                 continue;
             };
             let mut output = vec![0u8; 65_535];
-            let result = peer._tunnel.decapsulate(Some(source_ip), datagram, &mut output);
+            let result = peer._tunnel.decapsulate(Some(source.ip()), datagram, &mut output);
             match result {
                 TunnResult::Done => return GatewayPacketResult::Accepted,
                 TunnResult::Err(_) => continue,
                 TunnResult::WriteToNetwork(packet) => {
+                    peer.endpoint = Some(source);
                     let mut packets = vec![packet.to_vec()];
                     loop {
                         match peer._tunnel.decapsulate(None, &[], &mut output) {
@@ -188,18 +190,24 @@ impl MultiPeerSessionRegistry {
                             }
                         }
                     }
-                    return GatewayPacketResult::SendToNetwork(packets);
+                    return GatewayPacketResult::SendToNetwork {
+                        peer_public_key: peer_key,
+                        endpoint: source,
+                        packets,
+                    };
                 }
                 TunnResult::WriteToTunnelV4(packet, destination) => {
                     if destination != peer.assigned_ip {
                         return GatewayPacketResult::Dropped;
                     }
+                    peer.endpoint = Some(source);
                     return GatewayPacketResult::DecapsulatedIpv4 {
                         packet: packet.to_vec(),
                         destination,
                     };
                 }
                 TunnResult::WriteToTunnelV6(packet, destination) => {
+                    peer.endpoint = Some(source);
                     return GatewayPacketResult::DecapsulatedIpv6 {
                         packet: packet.to_vec(),
                         destination,
@@ -208,6 +216,11 @@ impl MultiPeerSessionRegistry {
             }
         }
         GatewayPacketResult::Dropped
+    }
+
+    /// Return the most recently authenticated UDP endpoint for a peer.
+    pub fn peer_endpoint(&self, peer_public_key_base64: &str) -> Option<SocketAddr> {
+        self.peers.get(peer_public_key_base64).and_then(|peer| peer.endpoint)
     }
 
     pub fn peer_count(&self) -> usize {
@@ -307,10 +320,11 @@ mod tests {
             None
         );
         let response = registry.process_datagram(
-            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)),
+            SocketAddr::from(([192, 0, 2, 10], 51820)),
             &request,
         );
-        assert!(matches!(response, GatewayPacketResult::SendToNetwork(_)));
+        assert!(matches!(response, GatewayPacketResult::SendToNetwork { .. }));
+        assert_eq!(registry.peer_endpoint(&remote_public), Some(SocketAddr::from(([192, 0, 2, 10], 51820))));
     }
 
     #[test]
