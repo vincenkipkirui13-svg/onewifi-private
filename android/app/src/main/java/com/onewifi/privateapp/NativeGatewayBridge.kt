@@ -3,8 +3,9 @@ package com.onewifi.privateapp
 /**
  * Narrow JNI boundary for the experimental userspace gateway.
  *
- * The native engine is a one-peer proof of concept. run() blocks until the
- * engine exits or stop() is requested. Call run() on a dedicated worker
+ * The native engine is an experimental multi-peer shared UDP listener prototype.
+ * It does not forward inner packets to the internet yet. run() blocks until
+ * the engine exits or stop() is requested. Call run() on a dedicated worker
  * thread, then call destroy() only after run() has returned. Never log the
  * TOML passed to configure(), because it contains the gateway private key.
  */
