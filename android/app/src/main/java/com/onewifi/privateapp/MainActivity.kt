@@ -60,6 +60,9 @@ class MainActivity : ComponentActivity() {
     private var joining by mutableStateOf(false)
     private var heartbeatJob: Job? = null
     private var isHomeGateway by mutableStateOf(false)
+    private var isApprovedRemoteDevice by mutableStateOf(false)
+    private var remoteProvisioningBusy by mutableStateOf(false)
+    private var remoteProvisioningMessage by mutableStateOf("Remote peer has not been requested yet.")
     private var gatewayPendingCount by mutableStateOf(0)
     private var gatewaySyncMessage by mutableStateOf("Gateway peer queue has not been checked yet.")
     private var gatewaySyncing by mutableStateOf(false)
@@ -96,7 +99,11 @@ class MainActivity : ComponentActivity() {
                     gatewayPendingCount = gatewayPendingCount,
                     gatewaySyncMessage = gatewaySyncMessage,
                     gatewaySyncing = gatewaySyncing,
-                    onSyncGatewayPeers = ::syncGatewayPeers
+                    onSyncGatewayPeers = ::syncGatewayPeers,
+                    isApprovedRemoteDevice = isApprovedRemoteDevice,
+                    remoteProvisioningBusy = remoteProvisioningBusy,
+                    remoteProvisioningMessage = remoteProvisioningMessage,
+                    onRequestRemoteProvisioning = ::requestRemoteProvisioning
                 )
             }
         }
@@ -114,6 +121,7 @@ class MainActivity : ComponentActivity() {
                     if (!credential.isNullOrBlank()) {
                         val heartbeat = DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
                         isHomeGateway = heartbeat.approved && heartbeat.isHomeGateway
+                        isApprovedRemoteDevice = heartbeat.approved && !heartbeat.isHomeGateway
                         if (isHomeGateway) {
                             refreshGatewayPeerQueue(credential)
                         } else {
@@ -205,6 +213,40 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun requestRemoteProvisioning() {
+        if (remoteProvisioningBusy || !isApprovedRemoteDevice) return
+        remoteProvisioningBusy = true
+        remoteProvisioningMessage = "Requesting a peer assignment securely…"
+        lifecycleScope.launch {
+            try {
+                val credential = withContext(Dispatchers.IO) {
+                    DeviceKeyStore(this@MainActivity).getDeviceCredential()
+                }
+                if (credential.isNullOrBlank()) {
+                    remoteProvisioningMessage = "This phone has no stored device credential. Rejoin the family network."
+                } else {
+                    val api = RemotePeerProvisioningApi()
+                    val request = api.requestAssignment(ONEWIFI_SERVICE_URL, credential)
+                    val result = if (request.provisioned) {
+                        api.fetchConfiguration(ONEWIFI_SERVICE_URL, credential)
+                    } else {
+                        request
+                    }
+                    remoteProvisioningMessage = result.message +
+                        if (result.configuration != null) {
+                            " Public peer details were validated locally. The VPN remains inactive until the home gateway data path is verified."
+                        } else {
+                            " No VPN configuration has been activated."
+                        }
+                }
+            } catch (error: Exception) {
+                remoteProvisioningMessage = error.message ?: "Could not request remote peer provisioning."
+            } finally {
+                remoteProvisioningBusy = false
+            }
+        }
+    }
+
     private fun joinNetwork(code: String, password: String, deviceName: String) {
         if (joining) return
         joining = true
@@ -232,6 +274,8 @@ class MainActivity : ComponentActivity() {
                     ONEWIFI_SERVICE_URL,
                     result.deviceCredential
                 )
+                isHomeGateway = heartbeat.approved && heartbeat.isHomeGateway
+                isApprovedRemoteDevice = heartbeat.approved && !heartbeat.isHomeGateway
                 joinMessage = if (heartbeat.approved) {
                     "Device registered and authenticated. Connection status: ${heartbeat.connectionStatus}. Your private key stayed on this phone. The VPN is not active yet."
                 } else {
@@ -260,7 +304,11 @@ private fun OnewifiScreen(
     gatewayPendingCount: Int,
     gatewaySyncMessage: String,
     gatewaySyncing: Boolean,
-    onSyncGatewayPeers: () -> Unit
+    onSyncGatewayPeers: () -> Unit,
+    isApprovedRemoteDevice: Boolean,
+    remoteProvisioningBusy: Boolean,
+    remoteProvisioningMessage: String,
+    onRequestRemoteProvisioning: () -> Unit
 ) {
     var mode by remember { mutableStateOf(if (invitationCode.isNotBlank()) AppMode.REMOTE else AppMode.HOME) }
     LaunchedEffect(invitationCode) {
@@ -362,6 +410,39 @@ private fun OnewifiScreen(
                     }
                 }
             } else {
+                if (isApprovedRemoteDevice) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Remote connection provisioning", fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "Request an approved peer assignment and check whether the home gateway has installed it and published a verified endpoint.",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Button(
+                                onClick = onRequestRemoteProvisioning,
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !remoteProvisioningBusy
+                            ) {
+                                Text(if (remoteProvisioningBusy) "Checking gateway…" else "Request / check connection")
+                            }
+                            Text(
+                                remoteProvisioningMessage,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                "The app never activates the VPN from an unverified endpoint. Your private key remains on this phone.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
                 Text("Join a family network", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 StepCard("1. Open your invitation", "Tap the secure invitation link or scan its QR code. The invitation code will appear below.")
                 StepCard("2. Enter the separate password", "Ask the network owner for the password. It is never included in the link or QR code.")
