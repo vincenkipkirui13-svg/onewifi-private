@@ -5,6 +5,7 @@ export default function App() {
   const [mode, setMode] = useState('home');
   const [menuOpen, setMenuOpen] = useState(false);
   const [password, setPassword] = useState('');
+  const [ownerKey, setOwnerKey] = useState('');
   const [invite, setInvite] = useState(null);
   const [qr, setQr] = useState('');
   const [copied, setCopied] = useState(false);
@@ -34,13 +35,22 @@ export default function App() {
     } catch (e) { setAppError('The invitation link could not be read.'); }
   }, []);
 
-  function createInvite(e) {
+  async function createInvite(e) {
     e.preventDefault();
-    if (password.trim().length < 6) return;
-    const bytes = new Uint8Array(6);
-    window.crypto.getRandomValues(bytes);
-    const code = Array.from(bytes, b => (b % 36).toString(36)).join('').toUpperCase();
-    setInvite({ code });
+    setMessage('');
+    if (password.length < 8 || !ownerKey) return;
+    try {
+      const response = await fetch('/api/invitations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + ownerKey },
+        body: JSON.stringify({ password })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Could not create invitation.');
+      setInvite({ code: data.code, expiresAt: data.expiresAt });
+    } catch (error) {
+      setMessage(error.message || 'Invitation creation failed.');
+    }
   }
 
   async function copyLink() {
@@ -48,9 +58,25 @@ export default function App() {
     catch { setCopied(false); setMessage('Copy was blocked by your browser. Select and copy the link manually.'); }
   }
 
-  function join(e) {
+  async function join(e) {
     e.preventDefault();
-    setMessage('This is a visual preview. Secure invitation verification and the real encrypted VPN connection will be added with the backend and Android app.');
+    setMessage('');
+    try {
+      let code = joinCode.trim();
+      if (code.includes('/')) {
+        try { code = new URL(code).searchParams.get('code') || code; } catch {}
+      }
+      const response = await fetch('/api/invitations/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, password: joinPassword })
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || 'Invitation verification failed.');
+      setMessage('Invitation verified successfully. Device registration and the Android VPN connection are not active yet.');
+    } catch (error) {
+      setMessage(error.message || 'Could not verify invitation.');
+    }
   }
 
   return <div className="app-shell">
@@ -78,10 +104,10 @@ export default function App() {
           <article className="setup-card"><div className="card-top"><div className="step-icon"><Users/></div><span>03</span></div><h3>Invite your family</h3><p>Create a private invitation for a family member joining from another location.</p><div className="card-foot">Invitation preview available</div></article>
         </section>
         <section className="invite-section"><div className="invite-intro"><div className="invite-icon"><Link2/></div><div><h2>Invite a family member</h2><p>Share an invitation link or QR code. Send the password separately.</p></div></div>
-          {!invite ? <form className="invite-form" onSubmit={createInvite}><label htmlFor="invite-password">Invitation password</label><div className="input-row"><div className="input-wrap"><LockKeyhole size={17}/><input id="invite-password" type="password" minLength="6" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Create a password (at least 6 characters)" required/></div><button className="primary-button" type="submit"><Plus size={17}/> Create invitation</button></div><small className="field-hint">Preview only: no password is sent to a server.</small></form> :
-          <div className="invite-result"><div className="invite-details"><div className="success-line"><Check size={16}/> Invitation preview created</div><label>INVITATION CODE</label><div className="code-display">{invite.code}</div><label>SHAREABLE LINK</label><div className="share-link"><span>{inviteUrl}</span><button type="button" className="secondary-button" onClick={copyLink}><Copy size={15}/>{copied?'Copied':'Copy link'}</button></div><div className="password-reminder"><LockKeyhole size={15}/> Share the password separately.</div><button type="button" className="text-button" onClick={()=>{setInvite(null);setPassword('');}}>Close invitation preview</button></div><div className="qr-panel">{qr?<img src={qr} alt="Invitation QR code"/>:<div className="qr-placeholder"><QrCode size={32}/></div>}<strong>Scan to open invite</strong><small>QR contains the invitation link only.</small></div></div>}
+          {!invite ? <form className="invite-form" onSubmit={createInvite}><label htmlFor="owner-key">Owner access key</label><div className="input-wrap"><LockKeyhole size={17}/><input id="owner-key" type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter your private owner access key" required/></div><label htmlFor="invite-password">Invitation password (minimum 8 characters)</label><div className="input-row"><div className="input-wrap"><LockKeyhole size={17}/><input id="invite-password" type="password" minLength="8" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Create a strong invitation password" required/></div><button className="primary-button" type="submit"><Plus size={17}/> Create invitation</button></div><small className="field-hint">The owner key is sent only to the server API. Invitation passwords are stored as scrypt hashes.</small></form> :
+          <div className="invite-result"><div className="invite-details"><div className="success-line"><Check size={16}/> Secure invitation created</div><label>INVITATION CODE</label><div className="code-display">{invite.code}</div><label>SHAREABLE LINK</label><div className="share-link"><span>{inviteUrl}</span><button type="button" className="secondary-button" onClick={copyLink}><Copy size={15}/>{copied?'Copied':'Copy link'}</button></div><div className="password-reminder"><LockKeyhole size={15}/> Share the password separately. Invitation expires after 48 hours.</div><button type="button" className="text-button" onClick={()=>{setInvite(null);setPassword('');}}>Close invitation preview</button></div><div className="qr-panel">{qr?<img src={qr} alt="Invitation QR code"/>:<div className="qr-placeholder"><QrCode size={32}/></div>}<strong>Scan to open invite</strong><small>QR contains the invitation link only.</small></div></div>}
         </section>
-        <div className="notice"><Info size={17}/><p><strong>Prototype notice:</strong> This is the dashboard interface only. It does not yet create a real VPN tunnel or share internet access. The secure backend and native Android gateway still need to be built.</p></div>
+        <div className="notice"><Info size={17}/><p><strong>Development notice:</strong> Invitations are now stored and verified by the secure backend. This does not yet register devices or establish a VPN tunnel or share internet access.</p></div>
       </div> : <div className="page-wrap remote-wrap">
         <section className="welcome-row"><div><div className="eyebrow">JOIN YOUR FAMILY NETWORK</div><h1>Connect from anywhere.</h1><p>Use an invitation from your home network owner.</p></div><div className="mode-chip"><Smartphone size={15}/> Remote mode selected</div></section>
         <section className="remote-card"><div className="remote-visual"><div className="orbit orbit-one"/><div className="orbit orbit-two"/><div className="remote-visual-icon"><Globe2 size={36}/></div><div className="visual-caption"><span className="pulse-dot"/> PRIVATE FAMILY NETWORK</div></div><div className="remote-form-area"><div className="eyebrow">MEMBER ACCESS</div><h2>Join your network</h2><p>Enter the invitation details shared by your home network owner.</p><form className="join-form" onSubmit={join}><label htmlFor="invite-code">Invitation code or link</label><div className="input-wrap"><Link2 size={17}/><input id="invite-code" value={joinCode} onChange={e=>setJoinCode(e.target.value)} placeholder="Paste your invitation code or link" required/></div><label htmlFor="join-password">Invitation password</label><div className="input-wrap"><LockKeyhole size={17}/><input id="join-password" type="password" value={joinPassword} onChange={e=>setJoinPassword(e.target.value)} placeholder="Enter the password" required/></div><button className="primary-button full-button" type="submit">Continue securely　↗</button></form>{message&&<div className="inline-notice"><Info size={16}/>{message}</div>}<div className="join-security"><ShieldCheck size={16}/> Connection encryption will activate with the VPN engine.</div></div></section>
