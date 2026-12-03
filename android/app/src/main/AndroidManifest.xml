@@ -16,15 +16,8 @@
             </intent-filter>
         </activity>
 
-        <!-- WireGuard's own VpnService implementation. The app only starts it
-             after explicit Android consent and a trusted tunnel configuration. -->
-        <service
-            android:name="com.wireguard.android.backend.GoBackend$VpnService"
-            android:exported="true"
-            android:permission="android.permission.BIND_VPN_SERVICE">
-            <intent-filter>
-                <action android:name="android.net.VpnService" />
-            </intent-filter>
-        </service>
+        <!-- The WireGuard tunnel library contributes its own protected VpnService
+             declaration. Do not redeclare it here: manifest merging must preserve
+             the library's non-exported service and BIND_VPN_SERVICE protection. -->
     </application>
 </manifest>
