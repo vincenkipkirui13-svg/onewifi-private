@@ -181,8 +181,9 @@ impl MultiPeerSessionRegistry {
                     // peer and accepted by BoringTun (for example, a keepalive).
                     // Handshake-init packets have no receiver index and cannot
                     // update endpoint ownership through this branch.
+                    // A receiver index only identifies a candidate session. It does
+                    // not prove that this source owns the peer identity.
                     if receiver_index.is_some() {
-                        peer.endpoint = Some(source);
                         return GatewayPacketResult::Accepted;
                     }
                     continue;
@@ -193,9 +194,6 @@ impl MultiPeerSessionRegistry {
                     // remote peer proves possession of its private key. Send
                     // it to this datagram's source, but do not pin that source
                     // as the peer endpoint until an authenticated packet arrives.
-                    if receiver_index.is_some() {
-                        peer.endpoint = Some(source);
-                    }
                     let mut packets = vec![packet.to_vec()];
                     loop {
                         match peer._tunnel.decapsulate(None, &[], &mut output) {
