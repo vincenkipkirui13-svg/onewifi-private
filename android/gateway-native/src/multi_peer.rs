@@ -278,9 +278,19 @@ mod tests {
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
 
+        let remote_private_bytes: [u8; 32] = STANDARD
+            .decode(remote_private)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let gateway_public_bytes: [u8; 32] = STANDARD
+            .decode(gateway_public)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let mut remote = Tunn::new(
-            StaticSecret::from(STANDARD.decode(remote_private).unwrap().try_into().unwrap()),
-            PublicKey::from(STANDARD.decode(gateway_public).unwrap().try_into().unwrap()),
+            StaticSecret::from(remote_private_bytes),
+            PublicKey::from(gateway_public_bytes),
             None,
             None,
             7,
