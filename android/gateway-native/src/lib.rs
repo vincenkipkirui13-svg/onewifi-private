@@ -10,6 +10,7 @@ use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 struct GatewayInstance {
     config: Option<GatewayConfig>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+    stop_requested: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -59,6 +60,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCre
     Box::into_raw(Box::new(Mutex::new(GatewayInstance {
         config: None,
         shutdown: None,
+        stop_requested: false,
     }))) as usize as jlong
 }
 
@@ -98,6 +100,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
         return java_string(&mut env, "Stop the gateway before changing its configuration.");
     }
     state.config = Some(parsed);
+    state.stop_requested = false;
     null_mut()
 }
 
@@ -123,6 +126,9 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         state.shutdown = Some(shutdown_tx);
+        if state.stop_requested {
+            if let Some(sender) = state.shutdown.take() { let _ = sender.send(()); }
+        }
         (config, shutdown_rx)
     };
 
@@ -204,6 +210,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSto
         Ok(state) => state,
         Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
     };
+    state.stop_requested = true;
     if let Some(shutdown) = state.shutdown.take() {
         let _ = shutdown.send(());
     }
@@ -221,6 +228,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeDes
     let boxed = unsafe { Box::from_raw(handle as usize as *mut Handle) };
     {
         if let Ok(mut state) = boxed.lock() {
+            state.stop_requested = true;
             if let Some(shutdown) = state.shutdown.take() {
                 let _ = shutdown.send(());
             }
