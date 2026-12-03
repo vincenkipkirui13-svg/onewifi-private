@@ -164,15 +164,22 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         }
     };
 
-    let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
-        Ok(layer) => layer,
-        Err(_) => {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
-            return java_string(&mut env, "Could not initialize native gateway logging.");
-        }
+    #[cfg(target_os = "android")]
+    let _subscriber_guard = {
+        let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
+            Ok(layer) => layer,
+            Err(_) => {
+                if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+                return java_string(&mut env, "Could not initialize native gateway logging.");
+            }
+        };
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(android_layer))
     };
-    let subscriber = tracing_subscriber::registry().with(android_layer);
-    let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+    // Host-side unit tests do not link Android's liblog. Android builds use
+    // the platform logger above; non-Android targets use a plain registry.
+    #[cfg(not(target_os = "android"))]
+    let _subscriber_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
     let result = runtime.block_on(async move {
         let task = tokio::spawn(libwgslirpy::run(
