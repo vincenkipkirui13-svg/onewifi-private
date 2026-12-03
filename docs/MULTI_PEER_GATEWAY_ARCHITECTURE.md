@@ -122,5 +122,5 @@ The reference project's `TunnelManager` demonstrates the multi-peer shape, but i
 - Backend device approval, heartbeat, peer assignment, and fail-closed endpoint metadata: implemented.
 - Gateway peer queue validation: implemented.
 - Installation acknowledgement: deliberately blocked until native installation can be proven.
-- Multi-peer BoringTun replacement: architecture selected; implementation and tests not yet complete.
+- Multi-peer BoringTun replacement: bounded session registry and an in-memory inbound packet-processing core are implemented; receiver-index packets target one peer, handshake initiations use bounded candidate checks, and queued network responses are drained. UDP socket ownership, endpoint tracking, handshake flood controls, timers, forwarding and end-to-end tests are still not implemented.
 - Actual remote traffic through home Wi-Fi: not yet verified.
