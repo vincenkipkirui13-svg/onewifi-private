@@ -82,7 +82,8 @@ class EnrollmentApi {
                 deviceId = device.getString("id"),
                 deviceName = device.optString("name", deviceName),
                 status = device.optString("status", "pending"),
-                vpnReady = response.optBoolean("vpnReady", false)
+                vpnReady = response.optBoolean("vpnReady", false),
+                deviceCredential = response.getString("deviceCredential")
             )
         } finally {
             connection.disconnect()
@@ -94,7 +95,8 @@ data class EnrollmentResult(
     val deviceId: String,
     val deviceName: String,
     val status: String,
-    val vpnReady: Boolean
+    val vpnReady: Boolean,
+    val deviceCredential: String
 )
 
 class EnrollmentException(
