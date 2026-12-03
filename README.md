@@ -1,0 +1,54 @@
+# ONEWIFI Private
+
+**One connection. Wherever life takes you.**
+
+ONEWIFI Private is a private-family connectivity project. The long-term goal is to let invited family devices securely route their internet traffic through an always-on Android phone connected to the home router.
+
+## Current milestone: web interface prototype
+
+This repository currently contains the first responsive dashboard prototype:
+- One application with manually selected Home Mode and Remote Mode.
+- Home gateway preparation checklist.
+- Local invitation preview with password entry, invitation code, shareable link, and QR code.
+- Remote onboarding form.
+- Responsive desktop and mobile layouts.
+
+**Important:** The current web interface is not a VPN. It does not establish a tunnel, authenticate remote devices with a server, or route internet traffic through the home network. The invitation preview is generated locally in the browser and is not a production security mechanism.
+
+## Planned architecture
+
+1. **Web dashboard:** React + Vite, deployed on Vercel.
+2. **Coordination backend:** secure invitation creation/verification, device registration, access revocation, and connection coordination.
+3. **Android application:** Kotlin native app using Android `VpnService` and a WireGuard-based encrypted tunnel.
+4. **Connectivity:** direct peer-to-peer tunnel when possible, with a relay fallback where required.
+5. **Verification:** confirm that a remote device's public internet traffic exits through the home connection.
+
+Vercel should host the dashboard and coordination APIs, not carry the family members' VPN traffic.
+
+## Security requirements before real use
+
+- Generate invitation secrets using cryptographically secure randomness on the server.
+- Store password hashes, never plaintext passwords.
+- Use expiring, revocable invitations and per-device credentials.
+- Rate-limit password attempts and avoid logging invitation secrets.
+- Encrypt tunnel traffic end-to-end.
+- Clearly show connection state only after the tunnel is actually established.
+
+## Device and network constraints
+
+A phone being connected to home WiFi does not automatically mean Android will forward remote clients' internet traffic. Android gateway forwarding, battery/background restrictions, carrier-grade NAT, router behavior, and relay requirements must be tested on the actual home phone and network before promising full functionality.
+
+The home Android phone model and Android version will be confirmed later. The initial dashboard is device-independent.
+
+## Development
+
+```bash
+npm install
+npm run dev
+```
+
+Production build:
+
+```bash
+npm run build
+```
