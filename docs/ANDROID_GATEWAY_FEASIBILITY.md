@@ -71,3 +71,16 @@ If the prototype cannot be built and maintained against the current Android tool
 The Android remote-mode screen now exposes an authenticated request/check action for approved remote devices. It calls `POST /api/devices/peer-config` to request or reuse a peer assignment, then calls `GET` only when the assignment is already reported as installed. The Kotlin client validates the returned gateway public key, endpoint hostname and port, assigned tunnel address, and allowed-route values before representing any peer configuration in memory.
 
 The client never sends the remote device's private key and never starts the VPN from this response. Expected waiting states (gateway offline, awaiting gateway installation, or endpoint not verified) are displayed as non-connected states. The API's current heartbeat policy deliberately keeps `transportReady=false`, so an endpoint is not released until a future server-verified reachability mechanism is implemented. Even if peer parameters become available later, the tunnel must remain inactive until the gateway data plane and end-to-end egress are tested.
+
+
+## Gateway peer installation safety gate
+
+The Android home gateway now validates each queued peer record before showing it as eligible: assignment/device identifiers, a canonical non-zero 32-byte WireGuard public key, a bounded device name, and a tunnel address in the reserved `10.77.0.2/32`–`10.77.0.254/32` range. Malformed records are rejected and counted locally.
+
+The gateway acknowledgement endpoint deliberately refuses to mark a peer assignment active. A device-authenticated POST is not proof that a WireGuard peer was installed, and the current native adapter has no authenticated installation receipt. The API therefore returns `gateway_installation_unverified` and keeps `vpnReady=false`.
+
+### Multi-device engine blocker
+
+The current `libwgslirpy` implementation accepts one peer public key per engine instance; its upstream project describes maintaining a WireGuard connection with one peer. It is therefore not safe to start one instance per family member on the same UDP listen port, nor to claim multi-device support by merely fetching multiple peer records. A proper multi-peer server/hub implementation is required before gateway installation can be wired to the UI. See the upstream project description and crate documentation: https://github.com/vi/wgslirpy and https://docs.rs/libwgslirpy/0.2.0/libwgslirpy/.
+
+No peer is acknowledged, no VPN is activated, and no traffic is routed by this stage.
