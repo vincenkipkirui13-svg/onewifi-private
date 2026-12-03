@@ -3,7 +3,7 @@ import { timingSafeEqual } from 'node:crypto';
 
 const json = (res, status, body) => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(body)); };
 function authorized(req) {
-  const supplied = String(req.headers.authorization || '').replace(/^Bearer\\s+/i, '');
+  const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const expected = String(process.env.ONEWIFI_OWNER_SECRET || '');
   const a = Buffer.from(supplied); const b = Buffer.from(expected);
   return !!expected && a.length === b.length && timingSafeEqual(a, b);
