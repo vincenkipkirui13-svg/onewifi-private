@@ -1,5 +1,6 @@
 import { neon } from '@neondatabase/serverless';
 import { createHash } from 'node:crypto';
+import { isWireGuardPublicKey } from '../_lib/wireguard-key.js';
 
 const json = (res, status, body) => {
   res.statusCode = status;
@@ -8,14 +9,6 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 const hash = value => createHash('sha256').update(value).digest('hex');
-
-function isWireGuardPublicKey(value) {
-  if (typeof value !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value)) return false;
-  const decoded = Buffer.from(value, 'base64');
-  return decoded.length === 32 &&
-    decoded.toString('base64') === value &&
-    decoded.some(byte => byte !== 0);
-}
 
 export default async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
