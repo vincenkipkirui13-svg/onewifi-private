@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
     private var joinMessage by mutableStateOf("")
     private var joining by mutableStateOf(false)
     private var heartbeatJob: Job? = null
+    private var isHomeGateway by mutableStateOf(false)
+    private var gatewayPendingCount by mutableStateOf(0)
+    private var gatewaySyncMessage by mutableStateOf("Gateway peer queue has not been checked yet.")
+    private var gatewaySyncing by mutableStateOf(false)
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -87,7 +91,12 @@ class MainActivity : ComponentActivity() {
                     joinMessage = joinMessage,
                     joining = joining,
                     onRequestVpnPermission = ::requestVpnPermission,
-                    onJoinNetwork = ::joinNetwork
+                    onJoinNetwork = ::joinNetwork,
+                    isHomeGateway = isHomeGateway,
+                    gatewayPendingCount = gatewayPendingCount,
+                    gatewaySyncMessage = gatewaySyncMessage,
+                    gatewaySyncing = gatewaySyncing,
+                    onSyncGatewayPeers = ::syncGatewayPeers
                 )
             }
         }
@@ -103,7 +112,18 @@ class MainActivity : ComponentActivity() {
                         DeviceKeyStore(this@MainActivity).getDeviceCredential()
                     }
                     if (!credential.isNullOrBlank()) {
-                        DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+                        val heartbeat = DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+                        isHomeGateway = heartbeat.approved && heartbeat.isHomeGateway
+                        if (isHomeGateway) {
+                            refreshGatewayPeerQueue(credential)
+                        } else {
+                            gatewayPendingCount = 0
+                            gatewaySyncMessage = if (heartbeat.approved) {
+                                "This device is not the selected home gateway."
+                            } else {
+                                "Waiting for owner approval before gateway sync."
+                            }
+                        }
                     }
                 } catch (_: Exception) {
                     // A missed heartbeat is safe: the server will age this device offline.
@@ -149,6 +169,39 @@ class MainActivity : ComponentActivity() {
             permissionMessage = "VPN permission is already granted. Secure tunnel provisioning is not configured yet."
         } else {
             vpnPermissionLauncher.launch(consentIntent)
+        }
+    }
+
+    private suspend fun refreshGatewayPeerQueue(credential: String) {
+        try {
+            val queue = GatewayPeerSyncApi().fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+            gatewayPendingCount = queue.peers.size
+            gatewaySyncMessage = if (queue.peers.isEmpty()) {
+                "No pending peer requests. The gateway tunnel installer is not active yet."
+            } else {
+                "${queue.peers.size} peer request(s) waiting. Requests are visible but not installed; the gateway server adapter is not available yet."
+            }
+        } catch (error: Exception) {
+            gatewaySyncMessage = error.message ?: "Could not sync the gateway peer queue."
+        }
+    }
+
+    private fun syncGatewayPeers() {
+        if (gatewaySyncing || !isHomeGateway) return
+        gatewaySyncing = true
+        lifecycleScope.launch {
+            try {
+                val credential = withContext(Dispatchers.IO) {
+                    DeviceKeyStore(this@MainActivity).getDeviceCredential()
+                }
+                if (credential.isNullOrBlank()) {
+                    gatewaySyncMessage = "This device has no stored gateway credential. Re-enrol it."
+                } else {
+                    refreshGatewayPeerQueue(credential)
+                }
+            } finally {
+                gatewaySyncing = false
+            }
         }
     }
 
@@ -202,7 +255,12 @@ private fun OnewifiScreen(
     joinMessage: String,
     joining: Boolean,
     onRequestVpnPermission: () -> Unit,
-    onJoinNetwork: (String, String, String) -> Unit
+    onJoinNetwork: (String, String, String) -> Unit,
+    isHomeGateway: Boolean,
+    gatewayPendingCount: Int,
+    gatewaySyncMessage: String,
+    gatewaySyncing: Boolean,
+    onSyncGatewayPeers: () -> Unit
 ) {
     var mode by remember { mutableStateOf(if (invitationCode.isNotBlank()) AppMode.REMOTE else AppMode.HOME) }
     LaunchedEffect(invitationCode) {
@@ -276,6 +334,33 @@ private fun OnewifiScreen(
                 StepCard("1. Stay on home WiFi", "Keep this Android phone connected to your home router and power.")
                 StepCard("2. Allow VPN permission", "Android requires your approval before an app can create a VPN connection.")
                 StepCard("3. Keep the gateway safe", "The home-side tunnel server and traffic forwarding are still being built.")
+                if (isHomeGateway) {
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("Gateway peer requests", fontWeight = FontWeight.SemiBold)
+                            Text("Pending requests: $gatewayPendingCount")
+                            Text(gatewaySyncMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Button(
+                                onClick = onSyncGatewayPeers,
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !gatewaySyncing
+                            ) {
+                                Text(if (gatewaySyncing) "Checking requests…" else "Sync peer requests")
+                            }
+                            Text(
+                                "This step only retrieves approved device public keys and assigned tunnel addresses. It does not install peers or route traffic.",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
             } else {
                 Text("Join a family network", fontSize = 20.sp, fontWeight = FontWeight.Bold)
                 StepCard("1. Open your invitation", "Tap the secure invitation link or scan its QR code. The invitation code will appear below.")
