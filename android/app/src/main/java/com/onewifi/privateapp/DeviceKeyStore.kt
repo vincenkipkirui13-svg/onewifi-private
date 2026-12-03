@@ -24,18 +24,25 @@ class DeviceKeyStore(context: Context) {
         .getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE)
 
     @Synchronized
-    fun getOrCreatePublicKey(): String {
+    fun getOrCreatePublicKey(): String = getOrCreateKeyPair().publicKey.toBase64()
+
+    /**
+     * Returns this device's private WireGuard key only to trusted in-process
+     * gateway code. Callers must never log, upload, or persist this value.
+     */
+    @Synchronized
+    internal fun getOrCreatePrivateKeyForGateway(): String =
+        getOrCreateKeyPair().privateKey.toBase64()
+
+    private fun getOrCreateKeyPair(): KeyPair {
         val encrypted = preferences.getString(ENCRYPTED_PRIVATE_KEY, null)
-        val privateKey = if (encrypted == null) {
+        return if (encrypted == null) {
             val pair = KeyPair()
-            val encodedPrivate = pair.privateKey.toBase64()
-            persistPrivateKey(encodedPrivate)
-            pair.publicKey.toBase64()
+            persistPrivateKey(pair.privateKey.toBase64())
+            pair
         } else {
-            val restored = decryptPrivateKey(encrypted)
-            KeyPair(Key.fromBase64(restored)).publicKey.toBase64()
+            KeyPair(Key.fromBase64(decryptPrivateKey(encrypted)))
         }
-        return privateKey
     }
 
     @Synchronized
