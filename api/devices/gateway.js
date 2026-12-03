@@ -17,21 +17,18 @@ export default async function handler(req, res) {
     const id = String(body.deviceId || '');
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json(res, 400, { error: 'A valid device ID is required.' });
     const sql = neon(process.env.DATABASE_URL);
+    const target = await sql`SELECT id FROM registered_devices WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status <> 'revoked' LIMIT 1`;
+    if (!target.length) return json(res, 404, { error: 'Device was not found or has been revoked.' });
+    // Clear the old selection before setting the new one to respect the one-gateway unique index.
+    await sql`UPDATE registered_devices SET is_home_gateway = false WHERE owner_id = 'primary-owner' AND is_home_gateway = true`;
     const rows = await sql`
       UPDATE registered_devices
-      SET is_home_gateway = (id = ${id}::uuid)
-      WHERE owner_id = 'primary-owner'
-        AND status <> 'revoked'
-        AND EXISTS (
-          SELECT 1 FROM registered_devices target
-          WHERE target.id = ${id}::uuid
-            AND target.owner_id = 'primary-owner'
-            AND target.status <> 'revoked'
-        )
+      SET is_home_gateway = true
+      WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status <> 'revoked'
       RETURNING id, device_name, status, is_home_gateway
     `;
     if (!rows.length) return json(res, 404, { error: 'Device was not found or has been revoked.' });
-    return json(res, 200, { selected: true, gateway: rows.find(device => device.is_home_gateway) || null, vpnReady: false });
+    return json(res, 200, { selected: true, gateway: rows[0], vpnReady: false });
   } catch (error) {
     console.error('ONEWIFI gateway selection failed', error?.message || error);
     return json(res, 500, { error: 'Could not select the home gateway.' });
