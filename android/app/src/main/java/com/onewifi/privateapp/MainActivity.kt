@@ -185,9 +185,12 @@ class MainActivity : ComponentActivity() {
             val queue = GatewayPeerSyncApi().fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
             gatewayPendingCount = queue.peers.size
             gatewaySyncMessage = if (queue.peers.isEmpty()) {
-                "No pending peer requests. The gateway tunnel installer is not active yet."
+                "No valid pending peer requests. The gateway tunnel installer is not active yet."
             } else {
-                "${queue.peers.size} peer request(s) waiting. Requests are visible but not installed; the gateway server adapter is not available yet."
+                "${queue.peers.size} valid peer request(s) waiting. Requests are not installed; the current native engine supports only one peer per instance and the multi-device gateway adapter is not ready."
+            }
+            if (queue.rejectedCount > 0) {
+                gatewaySyncMessage += " Rejected ${queue.rejectedCount} malformed peer record(s)."
             }
         } catch (error: Exception) {
             gatewaySyncMessage = error.message ?: "Could not sync the gateway peer queue."
