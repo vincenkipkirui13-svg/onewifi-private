@@ -82,3 +82,16 @@ The debug APK is produced at `android/app/build/outputs/apk/debug/app-debug.apk`
 **Still not implemented or verified:** automatic Android App Links domain verification (requires a production signing certificate fingerprint and `/.well-known/assetlinks.json`), a WireGuard server on the home phone, gateway packet forwarding/NAT, complete peer configuration with a real home endpoint, peer discovery, relay fallback, persistent background operation/reconnect, and real public-IP egress verification. The current HTTPS intent filter may offer ONEWIFI as an app choice; the private `onewifi://join` scheme is also supported. No tunnel is activated. Do not use this build as a working VPN.
 
 Never place private keys in source control, QR codes, logs, or client-visible dashboard data.
+
+
+## Secure device coordination foundation
+
+The development branch now includes device-bound API credentials and gateway presence coordination:
+- Each successful Android enrollment receives a random 256-bit device credential once. The backend stores only its SHA-256 hash with a 90-day expiry.
+- Android encrypts the credential at rest with the same Android Keystore-backed AES-GCM key used for the local WireGuard identity.
+- Owners explicitly approve pending devices before they can report as active or be selected as the home gateway.
+- Android sends authenticated HTTPS heartbeats every 30 seconds while the app is in the foreground. The owner device list treats a device as online only when an approved device has checked in within the last 90 seconds.
+- Revoking a device also revokes its API credentials and marks its gateway presence offline.
+- The additive schema migration is migrations/002_device_credentials.sql.
+
+**Important limitations:** foreground heartbeat is not yet a persistent background service. A device may show offline when Android stops the app or the process is killed. The home phone does not yet publish a live WireGuard server endpoint, install remote peers, or forward packets. No peer configuration is issued until those prerequisites can be authenticated and verified. No VPN or internet sharing is active.
