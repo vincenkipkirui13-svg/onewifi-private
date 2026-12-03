@@ -91,6 +91,7 @@ mod tests {
         let listener = tokio::spawn(run_udp_listener(address, {
             let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
             registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+            registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
             registry
         }, shutdown_rx));
 
