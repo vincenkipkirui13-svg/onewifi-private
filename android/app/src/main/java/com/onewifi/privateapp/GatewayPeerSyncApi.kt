@@ -49,6 +49,7 @@ class GatewayPeerSyncApi {
             }
 
             val array = response.optJSONArray("peers") ?: JSONArray()
+            var rejectedCount = 0
             val peers = buildList {
                 for (index in 0 until array.length()) {
                     val item = array.optJSONObject(index) ?: continue
@@ -57,9 +58,15 @@ class GatewayPeerSyncApi {
                     val name = item.optString("device_name")
                     val publicKey = item.optString("public_key")
                     val address = item.optString("assigned_address")
-                    if (assignmentId.isBlank() || deviceId.isBlank() ||
-                        name.isBlank() || publicKey.isBlank() || address.isBlank()
-                    ) continue
+                    val validId = assignmentId.matches(Regex("^[0-9a-fA-F-]{36}$")) &&
+                        deviceId.matches(Regex("^[0-9a-fA-F-]{36}$"))
+                    val validName = name.isNotBlank() && name.length <= 64
+                    val validKey = isCanonicalWireGuardPublicKey(publicKey)
+                    val validAddress = isReservedPeerAddress(address)
+                    if (!validId || !validName || !validKey || !validAddress) {
+                        rejectedCount += 1
+                        continue
+                    }
                     add(
                         GatewayPendingPeer(
                             assignmentId = assignmentId,
@@ -71,16 +78,32 @@ class GatewayPeerSyncApi {
                     )
                 }
             }
-            GatewayPeerQueue(peers = peers, vpnReady = response.optBoolean("vpnReady", false))
+            GatewayPeerQueue(peers = peers, vpnReady = false, rejectedCount = rejectedCount)
         } finally {
             connection.disconnect()
         }
     }
+    private fun isCanonicalWireGuardPublicKey(value: String): Boolean {
+        if (value.length != 44 || !value.endsWith("=")) return false
+        val decoded = try { android.util.Base64.decode(value, android.util.Base64.DEFAULT) }
+        catch (_: IllegalArgumentException) { return false }
+        return decoded.size == 32 &&
+            android.util.Base64.encodeToString(decoded, android.util.Base64.NO_WRAP) == value &&
+            decoded.any { it.toInt() != 0 }
+    }
+
+    private fun isReservedPeerAddress(value: String): Boolean {
+        val match = Regex("^10\\\\.77\\\\.0\\\\.(\\\\d{1,3})/32$").matchEntire(value) ?: return false
+        val host = match.groupValues[1].toIntOrNull() ?: return false
+        return host in 2..254
+    }
+
 }
 
 data class GatewayPeerQueue(
     val peers: List<GatewayPendingPeer>,
-    val vpnReady: Boolean
+    val vpnReady: Boolean,
+    val rejectedCount: Int
 )
 
 data class GatewayPendingPeer(
