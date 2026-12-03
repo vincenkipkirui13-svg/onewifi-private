@@ -106,3 +106,10 @@ The development branch now includes device-bound API credentials and gateway pre
 - Changing or revoking a gateway retires associated peer assignments. Revoking a remote device also retires its assignment.
 
 The Android home-gateway WireGuard server, background peer polling/installation, and endpoint discovery are not implemented yet. The API intentionally returns a not-ready response until the home gateway reports a real endpoint and acknowledges installation. The current app does not report transport readiness, so this control plane cannot activate a tunnel by itself.
+
+
+### Android home-gateway peer queue sync
+
+The Android Home Mode screen now detects whether the enrolled, owner-approved device is the selected home gateway. While the app is foregrounded it refreshes the authenticated heartbeat and, for the selected gateway only, retrieves the pending peer queue. Owners can also manually refresh the queue. The app currently displays the pending count and a clear not-installed status.
+
+This is intentionally not a peer installer. The current Android WireGuard `GoBackend` integration is a client-tunnel primitive; it does not expose a supported API to run a WireGuard server that accepts incoming family peers and forwards their traffic through the phone's Wi-Fi. The Android sync client therefore does not acknowledge a peer as installed. A separate gateway-side transport/server implementation must be selected and tested before acknowledgement or peer configuration release can be enabled.
