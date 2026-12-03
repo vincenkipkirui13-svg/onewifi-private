@@ -77,8 +77,10 @@ mod tests {
     async fn shared_listener_completes_wireguard_handshake_and_stops_cleanly() {
         let (gateway_private, gateway_public) = keypair(81);
         let (remote_private, remote_public) = keypair(82);
+        let (remote2_private, remote2_public) = keypair(83);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+        registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
 
         // Reserve a local port, then hand it to the listener for this test.
         let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -116,6 +118,30 @@ mod tests {
         assert_eq!(source, address);
         let mut remote_output = [0u8; 512];
         let _ = remote.decapsulate(Some(source.ip()), &response[..length], &mut remote_output);
+
+        // A second peer completes its own handshake through the same UDP socket.
+        let remote2_private_bytes: [u8; 32] = STANDARD.decode(remote2_private).unwrap().try_into().unwrap();
+        let mut remote2 = Tunn::new(
+            StaticSecret::from(remote2_private_bytes),
+            PublicKey::from(gateway_public_bytes),
+            None,
+            None,
+            10,
+            None,
+        ).unwrap();
+        let client2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut initiation2_buffer = [0u8; 256];
+        let initiation2 = match remote2.format_handshake_initiation(&mut initiation2_buffer, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected second handshake initiation, got {other:?}"),
+        };
+        client2.send_to(&initiation2, address).await.unwrap();
+        let mut response2 = [0u8; 512];
+        let (length2, source2) = timeout(Duration::from_secs(3), client2.recv_from(&mut response2))
+            .await.expect("shared listener did not return second handshake response").unwrap();
+        assert_eq!(source2, address);
+        let mut remote2_output = [0u8; 512];
+        let _ = remote2.decapsulate(Some(source2.ip()), &response2[..length2], &mut remote2_output);
 
         // Send an authenticated inner IPv4 packet. The listener accepts it but
         // intentionally does not forward it or emit a response in this stage.
