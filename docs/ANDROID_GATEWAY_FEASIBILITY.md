@@ -24,6 +24,20 @@ The current ONEWIFI `GoBackend` dependency is the official WireGuard Android cli
 - The documented implementation proxies TCP and UDP but does not provide general ICMP support. DNS, IPv4/IPv6 behavior, MTU, UDP NAT traversal, sleep/wake, and sustained throughput require independent tests.
 - A home phone behind carrier-grade NAT or a restrictive router may still be unreachable. A separate NAT-traversal/relay design remains necessary; Vercel is only the control plane and must not carry VPN packets.
 
+## Prototype integration progress
+
+An isolated Android arm64 Rust/JNI proof-of-concept crate now exists at `android/gateway-native`, using the published `libwgslirpy` library. A narrow Kotlin bridge exposes create/configure/run/stop/destroy operations. The Android CI workflow cross-compiles the native library for arm64 and packages it into the debug APK.
+
+This is engine scaffolding only:
+- The app does not start the native gateway automatically.
+- No foreground gateway service or owner start/stop UI is connected yet.
+- No real endpoint discovery, NAT traversal, or relay is implemented.
+- No peer installation acknowledgement is sent.
+- The native engine supports one peer per instance, not a multi-peer server.
+- No real-device traffic, DNS, sleep/wake, or egress test has passed yet.
+
+The bridge must run its blocking native call off the UI thread. Its configuration contains a private key and must never be logged or sent to the coordination backend. Destroy the native handle only after the blocking run call has returned.
+
 ## Decision
 
 Do not replace the current client tunnel or enable peer acknowledgements yet.
