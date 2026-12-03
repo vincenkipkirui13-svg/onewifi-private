@@ -74,7 +74,7 @@ class MainActivity : ComponentActivity() {
         val consentIntent = VpnService.prepare(this)
         if (consentIntent == null) {
             permissionGranted = true
-            permissionMessage = "VPN permission is already granted. The tunnel engine is not installed."
+            permissionMessage = "VPN permission is already granted. Secure tunnel provisioning is not configured yet."
         } else {
             vpnPermissionLauncher.launch(consentIntent)
         }
