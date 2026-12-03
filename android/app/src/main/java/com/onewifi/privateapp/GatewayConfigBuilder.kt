@@ -3,40 +3,48 @@ package com.onewifi.privateapp
 import android.util.Base64
 
 /**
- * Builds a single-peer, inbound-listening wgslirpy configuration.
+ * Builds the native shared-UDP-listener configuration for an approved peer set.
  *
- * The gateway's private key is supplied only from DeviceKeyStore and is kept
+ * The gateway private key is supplied only from DeviceKeyStore and is kept
  * in this transient TOML string for the foreground service handoff.
  */
 internal object GatewayConfigBuilder {
-    private const val GATEWAY_TUNNEL_IP = "10.77.0.1"
-    private const val GATEWAY_DNS = "10.77.0.1:53"
     private const val DEFAULT_LISTEN_PORT = 51820
+    private const val MAX_PROTOTYPE_PEERS = 3
 
     fun build(
         gatewayPrivateKey: String,
-        peer: GatewayPendingPeer,
+        peers: List<GatewayPendingPeer>,
         listenPort: Int = DEFAULT_LISTEN_PORT
     ): String {
         requireValidKey(gatewayPrivateKey, "Gateway private key")
-        requireValidKey(peer.publicKey, "Remote peer public key")
-        requireValidAssignment(peer.assignedAddress)
+        require(peers.isNotEmpty() && peers.size <= MAX_PROTOTYPE_PEERS) {
+            "The experimental gateway supports one to three approved peers."
+        }
         require(listenPort in 1024..65535) { "Gateway UDP port is invalid." }
+        peers.forEach { peer ->
+            requireValidKey(peer.publicKey, "Remote peer public key")
+            requireValidAssignment(peer.assignedAddress)
+        }
+        require(peers.map { it.publicKey }.distinct().size == peers.size) {
+            "The gateway peer list contains a duplicate public key."
+        }
+        require(peers.map { it.assignedAddress }.distinct().size == peers.size) {
+            "The gateway peer list contains a duplicate tunnel address."
+        }
 
-        // Omitting peer_endpoint is intentional: wgslirpy listens for the
-        // authenticated peer's first UDP packet and learns its source address.
+        val peerTables = peers.joinToString("\n\n") { peer ->
+            """
+                [[peers]]
+                public_key = "${peer.publicKey}"
+                assigned_address = "${peer.assignedAddress.removeSuffix("/32")}"
+            """.trimIndent()
+        }
         return """
             private_key = "$gatewayPrivateKey"
-            peer_key = "${peer.publicKey}"
-            keepalive_interval = 25
             bind_ip_port = "0.0.0.0:$listenPort"
-            dns_addr = "$GATEWAY_DNS"
-            pingable = "$GATEWAY_TUNNEL_IP"
-            mtu = 1280
-            tcp_buffer_size = 65536
-            incoming_udp = []
-            incoming_tcp = []
-            transmit_queue_capacity = 256
+
+            $peerTables
         """.trimIndent()
     }
 
