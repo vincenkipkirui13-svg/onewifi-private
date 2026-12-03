@@ -24,6 +24,8 @@ export default async function handler(req, res) {
       RETURNING id, device_name, status
     `;
     if (!rows.length) return json(res, 404, { error: 'Device was not found or is already revoked.' });
+    await sql`UPDATE device_credentials SET revoked_at = now() WHERE device_id = ${id}::uuid AND revoked_at IS NULL`;
+    await sql`UPDATE gateway_status SET status = 'offline', updated_at = now() WHERE device_id = ${id}::uuid`;
     return json(res, 200, { revoked: true, device: rows[0] });
   } catch (error) {
     console.error('ONEWIFI device revoke failed', error?.message || error);
