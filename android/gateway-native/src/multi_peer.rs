@@ -1,8 +1,8 @@
 //! Bounded multi-peer WireGuard session registry prototype.
 //!
-//! This module deliberately does not open sockets or forward packets yet.
-//! It proves that one gateway identity can own several independent BoringTun
-//! peer sessions and enforce unique tunnel-address ownership.
+//! This module owns bounded BoringTun peer sessions and authenticates incoming
+//! datagrams. The shared UDP listener handles socket I/O; inner packets are not
+//! forwarded to the internet in this stage.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -149,7 +149,8 @@ impl MultiPeerSessionRegistry {
     ///
     /// The caller owns the shared UDP socket and must send every
     /// SendToNetwork result to the datagram's source SocketAddr. Endpoint
-    /// ownership, rate limiting, timers and forwarding are separate milestones.
+    /// Endpoint changes are accepted only after BoringTun returns a non-error
+    /// result for the selected peer. Forwarding remains a separate milestone.
     pub fn process_datagram(
         &mut self,
         source: SocketAddr,
@@ -175,7 +176,17 @@ impl MultiPeerSessionRegistry {
             let mut output = vec![0u8; 65_535];
             let result = peer._tunnel.decapsulate(Some(source.ip()), datagram, &mut output);
             match result {
-                TunnResult::Done => return GatewayPacketResult::Accepted,
+                TunnResult::Done => {
+                    // A receiver-index-bearing packet has been routed to this
+                    // peer and accepted by BoringTun (for example, a keepalive).
+                    // Handshake-init packets have no receiver index and cannot
+                    // update endpoint ownership through this branch.
+                    if receiver_index.is_some() {
+                        peer.endpoint = Some(source);
+                        return GatewayPacketResult::Accepted;
+                    }
+                    continue;
+                },
                 TunnResult::Err(_) => continue,
                 TunnResult::WriteToNetwork(packet) => {
                     peer.endpoint = Some(source);
@@ -353,6 +364,21 @@ mod tests {
         );
         assert!(matches!(response, GatewayPacketResult::SendToNetwork { .. }));
         assert_eq!(registry.peer_endpoint(&remote_public), Some(SocketAddr::from(([192, 0, 2, 10], 51820))));
+    }
+
+    #[test]
+    fn rejected_datagrams_cannot_change_a_peer_endpoint() {
+        let (gateway_private, _) = keypair(73);
+        let (_, remote_public) = keypair(74);
+        let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+        let result = registry.process_datagram(
+            SocketAddr::from(([203, 0, 113, 9], 40000)),
+            &[1, 2, 3, 4],
+        );
+        assert_eq!(result, GatewayPacketResult::Dropped);
+        assert_eq!(registry.peer_endpoint(&remote_public), None);
     }
 
     #[test]
