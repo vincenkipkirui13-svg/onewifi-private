@@ -4,7 +4,7 @@
 
 ONEWIFI Private is a private-family connectivity project. The long-term goal is to let invited family devices securely route their internet traffic through an always-on Android phone connected to the home router.
 
-## Current milestone: invitation and device onboarding backend
+## Current milestone: device onboarding and gateway management
 
 This repository currently contains the first responsive dashboard prototype:
 - One application with manually selected Home Mode and Remote Mode.
@@ -12,10 +12,11 @@ This repository currently contains the first responsive dashboard prototype:
 - Server-side invitation creation with a cryptographically random code, SHA-256 code lookup hash, scrypt password hash, 48-hour expiry, and one-use limit.
 - Invitation verification with a 15-minute enrollment token and database-backed attempt throttling.
 - One-time Android device registration; devices remain pending until the native gateway is installed and connected.
-- Remote onboarding form with invitation verification and device-name registration.
+- Owner-authenticated device inventory, gateway selection, and device access revocation.
+- Database-backed invitation attempt throttling and one-time enrollment tokens.
 - Responsive desktop and mobile layouts.
 
-**Important:** The app is not yet a VPN. It does not establish a tunnel or route internet traffic through the home network. Device registration records an Android device as pending; it does not install or activate the native gateway.
+**Important:** The app is not yet a VPN. It does not establish a tunnel or route internet traffic through the home network. Device registration records an Android device as pending; owner management can select the intended home gateway or revoke a device. These controls do not install or activate the native gateway.
 
 ## Planned architecture
 
