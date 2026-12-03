@@ -212,16 +212,18 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSto
 
 #[no_mangle]
 pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeDestroy(
-    mut env: JNIEnv,
+    _env: JNIEnv,
     _this: JObject,
     handle: jlong,
 ) {
     if handle == 0 { return; }
     // Kotlin must call this only after nativeRun() has returned.
     let boxed = unsafe { Box::from_raw(handle as usize as *mut Handle) };
-    if let Ok(mut state) = boxed.lock() {
-        if let Some(shutdown) = state.shutdown.take() {
-            let _ = shutdown.send(());
+    {
+        if let Ok(mut state) = boxed.lock() {
+            if let Some(shutdown) = state.shutdown.take() {
+                let _ = shutdown.send(());
+            }
         }
     }
     drop(boxed);
