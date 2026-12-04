@@ -165,6 +165,9 @@ export function createVerifier({
   });
 
   http = createServer(async (req, res) => {
+    if (req.method === 'GET' && req.url === '/health') {
+      return sendJson(res, 200, { status: 'ok', pendingChallenges: challenges.size });
+    }
     if (req.method !== 'POST' || req.url !== '/v1/challenges/register') {
       return sendJson(res, 404, { error: 'Not found' });
     }
@@ -206,6 +209,9 @@ export function createVerifier({
     });
     return sendJson(res, 201, { registered: true });
   });
+  http.headersTimeout = 5000;
+  http.requestTimeout = 5000;
+  http.keepAliveTimeout = 1000;
 
   return {
     listen() {
