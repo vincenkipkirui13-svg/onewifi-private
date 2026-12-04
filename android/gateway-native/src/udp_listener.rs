@@ -18,7 +18,6 @@ use zeroize::Zeroize;
 
 const MAX_DATAGRAM_SIZE: usize = 65_535;
 
-#[derive(Clone)]
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
     pub secret: [u8; 32],
@@ -209,7 +208,6 @@ mod tests {
     #[tokio::test]
     async fn verifier_probe_uses_the_same_listener_socket_and_answers_once() {
         use crate::udp_probe::{registration_frame, response_frame};
-        use std::net::SocketAddr;
         use tokio::net::UdpSocket;
 
         let verifier = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
@@ -267,7 +265,6 @@ mod tests {
 
     #[tokio::test]
     async fn malformed_probe_magic_is_consumed_not_forwarded_to_wireguard() {
-        use std::net::SocketAddr;
         let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
         let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
         let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
