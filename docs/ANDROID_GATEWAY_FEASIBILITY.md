@@ -84,3 +84,25 @@ The gateway acknowledgement endpoint deliberately refuses to mark a peer assignm
 The original `libwgslirpy` candidate was confirmed to be one-peer-per-instance and was removed from the native gateway crate. The current isolated engine uses BoringTun with a bounded registry of up to three independent peer sessions, each with a reserved IPv4 address, behind one shared Tokio UDP socket. Receiver indices are used only as lookup hints; BoringTun must authenticate packets before plaintext is accepted. Handshake responses are sent to the datagram source without pinning it as the peer endpoint. Endpoint ownership is recorded only after authenticated IPv4 data passes the assigned-source check. This is an experimental multi-peer foundation, not production-ready multi-device support.
 
 No peer is acknowledged, no VPN is activated, and no traffic is routed by this stage.
+
+
+## Authenticated UDP endpoint verification — next transport gate
+
+A device heartbeat is control-plane liveness only. It must never promote `transportReady` or publish an endpoint. A client-supplied IP address, port, or boolean is not proof of inbound reachability.
+
+The next transport component must be a separately operated public UDP verifier (not a Vercel function and not the Neon database). It must use a stable public address and a single UDP socket for both observing the gateway's outbound registration datagram and sending the reachability probe back to the observed source address. This same-socket requirement matters because NAT mappings are generally scoped to the remote address and port.
+
+Required protocol before implementation:
+
+1. The gateway creates a short-lived, cryptographically random challenge identifier and secret through an authenticated HTTPS request. The backend stores only a hash of the secret, the gateway device ID, expiry, and unused status.
+2. The gateway sends a registration datagram from the actual WireGuard listener socket to the verifier. The verifier records the observed source IP and UDP port; it does not accept an endpoint supplied in the datagram payload.
+3. The verifier sends a challenge containing the identifier and nonce back to that observed source from the same UDP socket. The gateway validates the challenge and returns a response authenticated with the short-lived challenge secret.
+4. The verifier checks the response, nonce, source tuple, expiry, and one-time challenge state. It reports the observed endpoint to a backend-only verification endpoint authenticated with a verifier secret.
+5. The backend atomically consumes the challenge and stores the verified endpoint with a short expiry. Peer configuration may use it only while the verification is fresh and the gateway heartbeat is also fresh.
+6. Any Wi-Fi change, endpoint change, failed probe, expiry, gateway switch, or device revocation invalidates readiness. A new challenge is required.
+
+Security requirements: bind the proof to the exact gateway device and challenge; use constant-time MAC comparison; reject replay and expired challenges; rate-limit challenge creation and probe traffic; never log challenge secrets; never let the Android app call the verifier-result endpoint; and never treat a successful HTTPS heartbeat as UDP reachability.
+
+Important limitation: this verifier proves reachability only from its own public network vantage point. It does not guarantee that every remote family network can reach the gateway, and it does not solve symmetric NAT or carrier-grade NAT. If direct connectivity fails, a separately designed relay data plane will be needed. The verifier must not relay user traffic.
+
+No endpoint-verification API or readiness flag should be enabled until the verifier service, shared-socket UDP protocol, replay protections, backend atomic consumption, and external-network tests exist.
