@@ -15,3 +15,4 @@ CREATE INDEX IF NOT EXISTS gateway_udp_challenges_gateway_expiry_idx
 CREATE INDEX IF NOT EXISTS gateway_udp_challenges_unused_expiry_idx
   ON gateway_udp_challenges (expires_at)
   WHERE consumed_at IS NULL;
+\n-- Permit only one outstanding challenge per gateway.\nCREATE UNIQUE INDEX IF NOT EXISTS gateway_udp_challenges_one_open_per_gateway\n  ON gateway_udp_challenges (gateway_device_id)\n  WHERE consumed_at IS NULL;\n
