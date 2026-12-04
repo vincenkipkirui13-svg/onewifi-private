@@ -8,6 +8,7 @@ use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
 pub mod multi_peer;
+pub mod udp_probe;
 pub mod udp_listener;
 
 use multi_peer::MultiPeerSessionRegistry;
