@@ -40,8 +40,8 @@ export default async function handler(req, res) {
     if (current.is_home_gateway) {
       // A device heartbeat is not proof that an inbound UDP endpoint is
       // reachable. Never trust a client-supplied transportReady assertion.
-      // Endpoint metadata may be promoted only by a future server-verified
-      // reachability challenge or authenticated relay registration.
+      // Only the private UDP-verifier callback can promote endpoint metadata;
+      // the heartbeat itself must never assert reachability.
       const endpointMetadata = JSON.stringify({ transportReady: false });
       await sql`
         INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
