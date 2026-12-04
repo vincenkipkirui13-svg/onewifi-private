@@ -13,16 +13,36 @@ use tokio::sync::oneshot;
 use tokio::time::{interval, MissedTickBehavior};
 
 use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
+use crate::udp_probe::{has_probe_magic, parse_frame, registration_frame, response_frame, ProbeFrame};
+use zeroize::Zeroize;
 
 const MAX_DATAGRAM_SIZE: usize = 65_535;
+
+#[derive(Clone)]
+pub struct UdpProbeConfig {
+    pub challenge_id: [u8; 16],
+    pub secret: [u8; 32],
+    pub verifier_endpoint: SocketAddr,
+}
+
+impl Drop for UdpProbeConfig {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
 
 /// Bind one UDP socket, process packets serially, and stop when shutdown is signalled.
 pub async fn run_udp_listener(
     bind_address: SocketAddr,
     mut registry: MultiPeerSessionRegistry,
     mut shutdown: oneshot::Receiver<()>,
+    mut probe: Option<UdpProbeConfig>,
 ) -> io::Result<()> {
     let socket = UdpSocket::bind(bind_address).await?;
+    if let Some(config) = probe.as_ref() {
+        let registration = registration_frame(config.challenge_id);
+        socket.send_to(&registration, config.verifier_endpoint).await?;
+    }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -34,7 +54,27 @@ pub async fn run_udp_listener(
             }
             received = socket.recv_from(&mut receive_buffer) => {
                 let (length, source) = received?;
-                match registry.process_datagram(source, &receive_buffer[..length]) {
+                let datagram = &receive_buffer[..length];
+
+                // ONEWIFI verifier frames share this exact socket with WireGuard.
+                // Any datagram bearing our magic is intercepted, even if malformed,
+                // and can never be passed into BoringTun.
+                if has_probe_magic(datagram) {
+                    if let (Some(config), Some(ProbeFrame::Challenge { challenge_id, nonce })) =
+                        (probe.as_ref(), parse_frame(datagram))
+                    {
+                        if source == config.verifier_endpoint && challenge_id == config.challenge_id {
+                            let response = response_frame(challenge_id, nonce, &config.secret);
+                            socket.send_to(&response, source).await?;
+                            // The verifier consumes the challenge once. Do not retain
+                            // the secret after sending the single authenticated reply.
+                            probe = None;
+                        }
+                    }
+                    continue;
+                }
+
+                match registry.process_datagram(source, datagram) {
                     GatewayPacketResult::SendToNetwork { endpoint, packets, .. } => {
                         for packet in packets {
                             socket.send_to(&packet, endpoint).await?;
@@ -93,7 +133,7 @@ mod tests {
             registry.add_peer(&remote_public, "10.77.0.2").unwrap();
             registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
             registry
-        }, shutdown_rx));
+        }, shutdown_rx, None));
 
         let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
         let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
@@ -173,7 +213,7 @@ mod tests {
         let occupied = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await.unwrap();
         let address = occupied.local_addr().unwrap();
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
-        let result = run_udp_listener(address, registry, shutdown_rx).await;
+        let result = run_udp_listener(address, registry, shutdown_rx, None).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     }
 }
