@@ -102,6 +102,7 @@ test('verifies a challenge response from the same observed UDP source and calls 
   assert.equal(challengeInfo.port, ports.udpPort);
   const challenge = parseFrame(challengePacket);
   assert.equal(challenge.type, 2);
+  assert.equal(challenge.nonce.length, 32, 'challenge parser must expose its nonce');
 
   const mac = responseMac(secret, Buffer.from(challengeId.replaceAll('-', ''), 'hex'), challenge.nonce);
   const callbackPromise = new Promise((resolve, reject) => {
