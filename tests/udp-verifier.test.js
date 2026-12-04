@@ -49,6 +49,7 @@ test('response MAC is bound to challenge ID and nonce', () => {
 
 test('verifies a challenge response from the same observed UDP source and calls backend', async t => {
   let callbackBody;
+  let callbackCount = 0;
   const verifierToken = 'v'.repeat(40);
   const callbackToken = 'c'.repeat(40);
   const verifier = createVerifier({
@@ -60,6 +61,7 @@ test('verifies a challenge response from the same observed UDP source and calls 
     callbackToken,
     fetchImpl: async (_url, options) => {
       callbackBody = JSON.parse(options.body);
+      callbackCount += 1;
       return { ok: true, status: 200 };
     }
   });
@@ -107,4 +109,7 @@ test('verifies a challenge response from the same observed UDP source and calls 
   assert.equal(callbackBody.observedIp, '127.0.0.1');
   assert.equal(callbackBody.observedPort, source.port);
   assert.equal(callbackBody.challengeId, challengeId);
+  client.send(buildFrame(3, challengeId, Buffer.concat([challenge.nonce, mac])), ports.udpPort, '127.0.0.1');
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(callbackCount, 1, 'a successful challenge must not be replayable');
 });
