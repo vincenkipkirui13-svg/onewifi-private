@@ -49,7 +49,7 @@ export default async function handler(req, res) {
         ON CONFLICT (owner_id) DO UPDATE SET
           device_id = EXCLUDED.device_id,
           status = 'online',
-          endpoint_metadata = EXCLUDED.endpoint_metadata,
+          endpoint_metadata = CASE\n            WHEN gateway_status.endpoint_metadata->>'transportReady' = 'true'\n              AND (gateway_status.endpoint_metadata->>'verificationExpiresAt')::timestamptz > now()\n            THEN gateway_status.endpoint_metadata\n            ELSE EXCLUDED.endpoint_metadata\n          END,
           last_heartbeat_at = now(),
           updated_at = now()
       `;
