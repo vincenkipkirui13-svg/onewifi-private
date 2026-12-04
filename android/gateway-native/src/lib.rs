@@ -5,6 +5,7 @@ use std::net::SocketAddr;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use zeroize::Zeroize;
+use zeroize::Zeroize;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use tracing::{error, info};
@@ -85,11 +86,13 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
     input: JString,
 ) -> jstring {
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
-    let raw: String = match env.get_string(&input) {
+    let mut raw: String = match env.get_string(&input) {
         Ok(value) => value.into(),
         Err(_) => return java_string(&mut env, "Could not read gateway configuration."),
     };
-    let parsed = match toml::from_str::<GatewayConfig>(&raw) {
+    let parse_result = toml::from_str::<GatewayConfig>(&raw);
+    raw.zeroize();
+    let mut parsed = match parse_result {
         Ok(config) => config,
         Err(_) => return java_string(&mut env, "Gateway configuration is invalid."),
     };
@@ -148,7 +151,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
         };
-        let Some(config) = state.config.take() else {
+        let Some(mut config) = state.config.take() else {
             return java_string(&mut env, "Configure the gateway before starting it.");
         };
         if state.shutdown.is_some() {
@@ -204,9 +207,11 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     #[cfg(not(target_os = "android"))]
     let _subscriber_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
-    let probe = config.udp_probe.and_then(|value| {
+    let probe = config.udp_probe.take().and_then(|value| {
         let challenge_id = parse_uuid_bytes(&value.challenge_id)?;
-        let mut secret_vec = URL_SAFE_NO_PAD.decode(&value.secret).ok()?;
+        let mut secret_text = value.secret;
+        let mut secret_vec = URL_SAFE_NO_PAD.decode(&secret_text).ok()?;
+        secret_text.zeroize();
         let mut secret = [0u8; 32];
         secret.copy_from_slice(&secret_vec);
         secret_vec.zeroize();
