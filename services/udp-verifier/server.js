@@ -162,7 +162,7 @@ export function createVerifier({
       challenges.delete(item.id.replaceAll('-', ''));
     } catch {
       // Fail closed. A fresh challenge is required after callback failure.
-      challenges.delete(item.id);
+      challenges.delete(item.id.replaceAll('-', ''));
     }
   });
 
