@@ -33,7 +33,7 @@ export default async function handler(req, res) {
         typeof challengeId !== 'string' ||
         !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(challengeId) ||
         typeof gatewayDeviceId !== 'string' ||
-        !/^[0-9a-f-]{36}$/i.test(gatewayDeviceId) ||
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(gatewayDeviceId) ||
         !isIP(ip) || !Number.isInteger(port) || port < 1 || port > 65535) {
       return json(res, 400, { error: 'Invalid verifier result.' });
     }
