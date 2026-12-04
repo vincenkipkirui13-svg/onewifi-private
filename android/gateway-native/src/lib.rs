@@ -2,6 +2,8 @@ use jni::objects::{JObject, JString};
 use jni::sys::{jlong, jstring};
 use jni::JNIEnv;
 use std::net::SocketAddr;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use tracing::{error, info};
@@ -25,6 +27,16 @@ struct GatewayConfig {
     private_key: String,
     bind_ip_port: SocketAddr,
     peers: Vec<PeerConfig>,
+    #[serde(default)]
+    udp_probe: Option<UdpProbeConfig>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UdpProbeConfig {
+    challenge_id: String,
+    secret: String,
+    verifier_address: SocketAddr,
 }
 
 #[derive(serde::Deserialize)]
@@ -39,6 +51,18 @@ fn java_string(env: &mut JNIEnv, message: &str) -> jstring {
 }
 
 type Handle = Mutex<GatewayInstance>;
+
+fn parse_uuid_bytes(value: &str) -> Option<[u8; 16]> {
+    let compact: String = value.chars().filter(|c| *c != '-').collect();
+    if compact.len() != 32 || !compact.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut output = [0u8; 16];
+    for (index, byte) in output.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&compact[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(output)
+}
 
 #[no_mangle]
 pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCreate(
@@ -74,6 +98,15 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
         || parsed.peers.len() > multi_peer::MAX_PROTOTYPE_PEERS
     {
         return java_string(&mut env, "Gateway listener or peer settings are invalid.");
+    }
+
+    if let Some(probe) = &parsed.udp_probe {
+        if parse_uuid_bytes(&probe.challenge_id).is_none()
+            || URL_SAFE_NO_PAD.decode(&probe.secret).map(|v| v.len() != 32).unwrap_or(true)
+            || probe.verifier_address.port() == 0
+        {
+            return java_string(&mut env, "UDP verifier challenge configuration is invalid.");
+        }
     }
 
     // Validate the complete peer set before storing any configuration.
@@ -170,10 +203,22 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     #[cfg(not(target_os = "android"))]
     let _subscriber_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
+    let probe = config.udp_probe.and_then(|value| {
+        let challenge_id = parse_uuid_bytes(&value.challenge_id)?;
+        let secret_vec = URL_SAFE_NO_PAD.decode(&value.secret).ok()?;
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&secret_vec);
+        Some(udp_listener::UdpProbeConfig {
+            challenge_id,
+            secret,
+            verifier_endpoint: value.verifier_address,
+        })
+    });
     let result = runtime.block_on(udp_listener::run_udp_listener(
         config.bind_ip_port,
         registry,
         shutdown_rx,
+        probe,
     ));
 
     if let Ok(mut state) = instance.lock() { state.shutdown = None; }
