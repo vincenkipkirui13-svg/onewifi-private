@@ -207,6 +207,83 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verifier_probe_uses_the_same_listener_socket_and_answers_once() {
+        use crate::udp_probe::{registration_frame, response_frame};
+        use std::net::SocketAddr;
+        use tokio::net::UdpSocket;
+
+        let verifier = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let verifier_address = verifier.local_addr().unwrap();
+        let listener_reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener_address = listener_reservation.local_addr().unwrap();
+        drop(listener_reservation);
+
+        let challenge_id = [0x41; 16];
+        let secret = [0x52; 32];
+        let nonce = [0x63; 32];
+        let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
+        let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener = tokio::spawn(run_udp_listener(
+            listener_address,
+            registry,
+            shutdown_rx,
+            Some(UdpProbeConfig {
+                challenge_id,
+                secret,
+                verifier_endpoint: verifier_address,
+            }),
+        ));
+
+        let mut packet = [0u8; 256];
+        let (register_len, listener_source) = timeout(
+            Duration::from_secs(3),
+            verifier.recv_from(&mut packet),
+        ).await.unwrap().unwrap();
+        assert_eq!(&packet[..register_len], &registration_frame(challenge_id));
+
+        let mut challenge = Vec::from(registration_frame(challenge_id));
+        challenge[5] = 2;
+        challenge.extend_from_slice(&nonce);
+        verifier.send_to(&challenge, listener_source).await.unwrap();
+
+        let (response_len, response_source) = timeout(
+            Duration::from_secs(3),
+            verifier.recv_from(&mut packet),
+        ).await.unwrap().unwrap();
+        assert_eq!(response_source, listener_source, "probe response must use the same UDP socket");
+        assert_eq!(
+            &packet[..response_len],
+            &response_frame(challenge_id, nonce, &secret),
+        );
+
+        // A duplicate challenge is ignored after the one-time secret is dropped.
+        verifier.send_to(&challenge, listener_source).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), verifier.recv_from(&mut packet)).await.is_err());
+
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn malformed_probe_magic_is_consumed_not_forwarded_to_wireguard() {
+        use std::net::SocketAddr;
+        let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
+        let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener = tokio::spawn(run_udp_listener(address, registry, shutdown_rx, None));
+        client.send_to(b"OWF1malformed", address).await.unwrap();
+        let mut output = [0u8; 64];
+        assert!(timeout(Duration::from_millis(150), client.recv_from(&mut output)).await.is_err());
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
     async fn listener_rejects_port_conflicts() {
         let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
         let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
