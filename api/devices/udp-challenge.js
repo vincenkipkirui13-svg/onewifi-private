@@ -25,6 +25,8 @@ export default async function handler(req, res) {
     }
 
     await sql`DELETE FROM gateway_udp_challenges WHERE expires_at <= now() AND consumed_at IS NULL`;
+    const recent = await sql`SELECT 1 FROM gateway_udp_challenges WHERE gateway_device_id = ${device.id}::uuid AND created_at > now() - interval '15 seconds' LIMIT 1`;
+    if (recent.length) return json(res, 429, { challengeIssued: false, status: 'challenge_rate_limited', vpnReady: false });
     const challengeId = randomUUID();
     const secret = randomBytes(32);
     const secretText = secret.toString('base64url');
@@ -40,9 +42,10 @@ export default async function handler(req, res) {
         AND d.owner_id = ${device.owner_id}
         AND d.status = 'active'
         AND d.is_home_gateway = true
+      ON CONFLICT (gateway_device_id) WHERE consumed_at IS NULL DO NOTHING
       RETURNING challenge_id
     `;
-    if (!inserted.length) return json(res, 403, { error: 'Gateway is no longer active.' });
+    if (!inserted.length) return json(res, 409, { challengeIssued: false, status: 'challenge_already_pending', vpnReady: false });
 
     let verifierResponse;
     try {
