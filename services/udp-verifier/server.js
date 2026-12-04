@@ -144,7 +144,7 @@ export function createVerifier({
       item.nonce = randomBytes(32);
       const challenge = buildFrame(TYPES.CHALLENGE, item.idBytes, item.nonce);
       udp.send(challenge, rinfo.port, ip, error => {
-        if (error) challenges.delete(item.id);
+        if (error) challenges.delete(item.id.replaceAll('-', ''));
       });
       return;
     }
@@ -159,7 +159,7 @@ export function createVerifier({
     try {
       await report(item, rinfo);
       item.used = true;
-      challenges.delete(item.id);
+      challenges.delete(item.id.replaceAll('-', ''));
     } catch {
       // Fail closed. A fresh challenge is required after callback failure.
       challenges.delete(item.id);
@@ -194,10 +194,11 @@ export function createVerifier({
     prune();
     if (challenges.size >= MAX_CHALLENGES) return sendJson(res, 503, { error: 'Verifier at capacity' });
     const id = challengeId.toLowerCase();
-    if (challenges.has(id)) return sendJson(res, 409, { error: 'Challenge already registered' });
+    const challengeKey = id.replaceAll('-', '');
+    if (challenges.has(challengeKey)) return sendJson(res, 409, { error: 'Challenge already registered' });
     const secretBytes = Buffer.from(secret, 'base64url');
     if (secretBytes.length !== 32) return sendJson(res, 400, { error: 'Invalid challenge secret' });
-    challenges.set(id, {
+    challenges.set(challengeKey, {
       id,
       idBytes: uuidBytes(id),
       gatewayDeviceId,
