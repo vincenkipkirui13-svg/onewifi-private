@@ -7,6 +7,16 @@ import { buildFrame, parseFrame, responseMac, safeEqual, createVerifier } from '
 
 const id = '123e4567-e89b-42d3-a456-426614174000';
 
+function withTimeout(promise, milliseconds, message) {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), milliseconds);
+    })
+  ]).finally(() => clearTimeout(timer));
+}
+
 test('parses only exact versioned registration frame lengths', () => {
   const frame = buildFrame(1, id);
   assert.equal(frame.length, 22);
@@ -86,7 +96,7 @@ test('verifies a challenge response from the same observed UDP source and calls 
   client.bind(0, '127.0.0.1');
   await once(client, 'listening');
   const source = client.address();
-  const challengePromise = once(client, 'message');
+  const challengePromise = withTimeout(once(client, 'message'), 2000, 'Verifier did not return a UDP challenge');
   client.send(buildFrame(1, challengeId), ports.udpPort, '127.0.0.1');
   const [challengePacket, challengeInfo] = await challengePromise;
   assert.equal(challengeInfo.port, ports.udpPort);
