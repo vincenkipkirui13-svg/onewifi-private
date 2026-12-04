@@ -33,7 +33,7 @@ export function parseFrame(buffer) {
   return {
     type,
     id: buffer.subarray(6, 22).toString('hex'),
-    nonce: type === TYPES.RESPONSE ? buffer.subarray(22, 54) : null,
+    nonce: type === TYPES.CHALLENGE || type === TYPES.RESPONSE ? buffer.subarray(22, 54) : null,
     mac: type === TYPES.RESPONSE ? buffer.subarray(54, 86) : null
   };
 }
