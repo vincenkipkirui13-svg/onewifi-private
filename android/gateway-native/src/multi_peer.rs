@@ -294,6 +294,10 @@ fn ipv4_source_matches(packet: &[u8], expected_source: Ipv4Addr) -> bool {
     if header_length < 20 || packet.len() < header_length {
         return false;
     }
+    let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_length < header_length || total_length != packet.len() {
+        return false;
+    }
     let actual_source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     actual_source == expected_source
 }
@@ -310,6 +314,34 @@ fn decode_canonical_key(value: &str, label: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv4_source_validation_rejects_malformed_lengths_and_headers() {
+        let expected = Ipv4Addr::new(10, 77, 0, 2);
+        let mut valid = vec![0u8; 20];
+        valid[0] = 0x45;
+        valid[2..4].copy_from_slice(&20u16.to_be_bytes());
+        valid[12..16].copy_from_slice(&[10, 77, 0, 2]);
+        assert!(ipv4_source_matches(&valid, expected));
+
+        let mut short_total_length = valid.clone();
+        short_total_length[2..4].copy_from_slice(&19u16.to_be_bytes());
+        assert!(!ipv4_source_matches(&short_total_length, expected));
+
+        let mut oversized_total_length = valid.clone();
+        oversized_total_length[2..4].copy_from_slice(&21u16.to_be_bytes());
+        assert!(!ipv4_source_matches(&oversized_total_length, expected));
+
+        let mut invalid_header_length = valid.clone();
+        invalid_header_length[0] = 0x44;
+        assert!(!ipv4_source_matches(&invalid_header_length, expected));
+
+        let mut wrong_source = valid.clone();
+        wrong_source[12..16].copy_from_slice(&[10, 77, 0, 3]);
+        assert!(!ipv4_source_matches(&wrong_source, expected));
+
+        assert!(!ipv4_source_matches(&valid[..19], expected));
+    }
 
     fn keypair(seed: u8) -> (String, String) {
         let private = StaticSecret::from([seed; 32]);
