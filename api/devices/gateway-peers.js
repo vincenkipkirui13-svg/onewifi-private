@@ -47,9 +47,10 @@ export default async function handler(req, res) {
     }
 
     // Do not trust a device-side assertion as proof that the native
-    // WireGuard peer was installed. The current Android gateway engine is
-    // experimental and single-peer; no server acknowledgement is accepted
-    // until a future authenticated installation proof is implemented.
+    // WireGuard peer was installed. The native engine currently supports a
+    // bounded multi-peer prototype, but it is not wired to this queue and
+    // has no authenticated installation receipt. Keep acknowledgement
+    // disabled until that receipt is implemented and independently verified.
     return json(res, 409, {
       acknowledged: false,
       status: 'gateway_installation_unverified',
