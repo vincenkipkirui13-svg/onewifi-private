@@ -4,6 +4,7 @@ use jni::JNIEnv;
 use std::net::SocketAddr;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
+use zeroize::Zeroize;
 use std::ptr::null_mut;
 use std::sync::Mutex;
 use tracing::{error, info};
@@ -205,9 +206,10 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
 
     let probe = config.udp_probe.and_then(|value| {
         let challenge_id = parse_uuid_bytes(&value.challenge_id)?;
-        let secret_vec = URL_SAFE_NO_PAD.decode(&value.secret).ok()?;
+        let mut secret_vec = URL_SAFE_NO_PAD.decode(&value.secret).ok()?;
         let mut secret = [0u8; 32];
         secret.copy_from_slice(&secret_vec);
+        secret_vec.zeroize();
         Some(udp_listener::UdpProbeConfig {
             challenge_id,
             secret,
