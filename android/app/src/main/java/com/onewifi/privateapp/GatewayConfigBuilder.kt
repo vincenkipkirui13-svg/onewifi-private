@@ -1,6 +1,8 @@
 package com.onewifi.privateapp
 
 import android.util.Base64
+import java.net.Inet4Address
+import java.net.InetAddress
 
 /**
  * Builds the native shared-UDP-listener configuration for an approved peer set.
@@ -15,7 +17,8 @@ internal object GatewayConfigBuilder {
     fun build(
         gatewayPrivateKey: String,
         peers: List<GatewayPendingPeer>,
-        listenPort: Int = DEFAULT_LISTEN_PORT
+        listenPort: Int = DEFAULT_LISTEN_PORT,
+        udpChallenge: UdpChallenge? = null
     ): String {
         requireValidKey(gatewayPrivateKey, "Gateway private key")
         require(peers.isNotEmpty() && peers.size <= MAX_PROTOTYPE_PEERS) {
@@ -33,6 +36,26 @@ internal object GatewayConfigBuilder {
             "The gateway peer list contains a duplicate tunnel address."
         }
 
+        val probeTable = udpChallenge?.let { challenge ->
+            require(challenge.challengeId.matches(Regex("^[0-9a-fA-F-]{36}$"))) {
+                "UDP challenge ID is malformed."
+            }
+            require(challenge.secret.matches(Regex("^[A-Za-z0-9_-]{43}$"))) {
+                "UDP challenge secret is malformed."
+            }
+            require(challenge.verifierPort in 1..65535) { "UDP verifier port is invalid." }
+            val verifierIp = InetAddress.getAllByName(challenge.verifierHost)
+                .filterIsInstance<Inet4Address>()
+                .firstOrNull()?.hostAddress
+                ?: throw IllegalArgumentException("UDP verifier must resolve to an IPv4 address.")
+            """
+                [udp_probe]
+                challenge_id = "${challenge.challengeId}"
+                secret = "${challenge.secret}"
+                verifier_address = "$verifierIp:${challenge.verifierPort}"
+            """.trimIndent()
+        }.orEmpty()
+
         val peerTables = peers.joinToString("\n\n") { peer ->
             """
                 [[peers]]
@@ -45,6 +68,8 @@ internal object GatewayConfigBuilder {
             bind_ip_port = "0.0.0.0:$listenPort"
 
             $peerTables
+
+            $probeTable
         """.trimIndent()
     }
 
