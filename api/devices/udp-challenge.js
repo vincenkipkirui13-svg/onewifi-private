@@ -47,6 +47,10 @@ export default async function handler(req, res) {
     `;
     if (!inserted.length) return json(res, 409, { challengeIssued: false, status: 'challenge_already_pending', vpnReady: false });
 
+    // A new probe means the previously observed mapping may have changed.
+    // Invalidate it before the verifier begins; only its private callback can promote it again.
+    await sql\`UPDATE gateway_status\n      SET endpoint_metadata = '{"transportReady":false}'::jsonb, updated_at = now()\n      WHERE owner_id = \${device.owner_id} AND device_id = \${device.id}::uuid\`;
+
     let verifierResponse;
     try {
       verifierResponse = await fetch(`${process.env.UDP_VERIFIER_URL.replace(/\/$/, '')}/v1/challenges/register`, {
