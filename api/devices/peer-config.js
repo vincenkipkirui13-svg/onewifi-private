@@ -123,7 +123,7 @@ export default async function handler(req, res) {
     const metadata = row.endpoint_metadata || {};
     const host = String(metadata.endpointHost || '');
     const port = Number(metadata.endpointPort);
-    if (metadata.transportReady !== true || !/^[A-Za-z0-9.-]{1,253}$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    const verificationExpiry = Date.parse(metadata.verificationExpiresAt || '');\n    if (metadata.transportReady !== true || metadata.verificationMethod !== 'udp_challenge_v1' ||\n        !Number.isFinite(verificationExpiry) || verificationExpiry <= Date.now() ||\n        !/^[A-Za-z0-9.-]{1,253}$/.test(host) || !Number.isInteger(port) || port < 1 || port > 65535) {
       return json(res, 409, { provisioned: false, status: 'gateway_endpoint_unavailable', vpnReady: false });
     }
     if (!row.gateway_public_key) return json(res, 409, { provisioned: false, status: 'gateway_key_unavailable', vpnReady: false });
