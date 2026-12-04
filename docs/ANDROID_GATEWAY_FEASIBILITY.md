@@ -42,7 +42,7 @@ The foreground service declares the Android 14+ connected-device service type an
 
 Do not replace the current client tunnel or enable peer acknowledgements yet.
 
-Build an isolated, one-peer Android proof of concept around the wgslirpy userspace engine. Keep it behind an explicit experimental Home Gateway state and do not publish a gateway endpoint or mark a peer installed until all local checks pass.
+Continue the isolated BoringTun-based Android gateway prototype with its bounded three-peer registry and shared UDP listener. Keep it behind an explicit experimental Home Gateway state and do not publish a gateway endpoint or mark a peer installed until endpoint verification, installation receipts, and all local checks pass.
 
 If the prototype cannot be built and maintained against the current Android toolchain, or if multi-peer isolation proves unreliable, evaluate a small always-on home router/Linux gateway as the supported gateway option instead of pretending an ordinary Android phone can provide kernel NAT.
 
