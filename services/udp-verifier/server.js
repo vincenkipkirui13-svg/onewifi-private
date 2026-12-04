@@ -94,6 +94,8 @@ export function createVerifier({
     const time = now();
     let rate = sourceRates.get(ip);
     if (!rate || rate.resetAt <= time) {
+      if (!rate && sourceRates.size >= 10_000) prune();
+      if (!rate && sourceRates.size >= 10_000) return false;
       rate = { count: 0, resetAt: time + 60_000 };
       sourceRates.set(ip, rate);
     }
