@@ -167,3 +167,36 @@ fn unsupported_ipv6_packet_is_dropped_without_pinning_endpoint() {
     );
     assert_eq!(registry.peer_endpoint(&remote_public), None);
 }
+
+
+#[test]
+fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
+    let (gateway_private, gateway_public) = keypair(121);
+    let (peer_private, peer_public) = keypair(122);
+    let (_, other_public) = keypair(123);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&peer_public, "10.77.0.2").unwrap();
+    registry.add_peer(&other_public, "10.77.0.3").unwrap();
+
+    let endpoint = SocketAddr::from(([192, 0, 2, 51], 44001));
+    let mut remote = establish_peer(&mut registry, &peer_private, &gateway_public, endpoint);
+    assert!(matches!(
+        send_inner(&mut remote, &mut registry, endpoint, [10, 77, 0, 2]),
+        GatewayPacketResult::DecapsulatedIpv4 { .. }
+    ));
+    assert_eq!(registry.peer_endpoint(&peer_public), Some(endpoint));
+
+    // Revocation removes the endpoint and receiver-index mapping for that peer.
+    assert!(registry.remove_peer(&peer_public));
+    assert_eq!(registry.peer_endpoint(&peer_public), None);
+    assert_eq!(registry.peer_for_receiver_index(1 << 8), None);
+    assert!(registry.contains_peer(&other_public));
+    assert_eq!(registry.peer_for_receiver_index(2 << 8), Some(other_public.as_str()));
+
+    // Re-enrolling the same public key and address must receive a fresh index.
+    registry.add_peer(&peer_public, "10.77.0.2").unwrap();
+    assert_eq!(registry.peer_for_receiver_index(1 << 8), None);
+    assert_eq!(registry.peer_for_receiver_index(3 << 8), Some(peer_public.as_str()));
+    assert_eq!(registry.peer_endpoint(&peer_public), None);
+    assert!(registry.peer_owns_address(&peer_public, "10.77.0.2"));
+}
