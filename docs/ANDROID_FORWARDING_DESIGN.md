@@ -68,3 +68,13 @@ No approach is selected yet. Do not add a TUN-to-Wi-Fi forwarding implementation
 ## Current product status
 
 ONEWIFI's home UDP listener and peer authentication are experimental foundations only. The app does not yet provide a working remote internet connection through the home phone.
+
+## Candidate evaluation (December 2026)
+
+The first implementation candidate is **netstack-smoltcp**, behind a small ONEWIFI-owned adapter. Its published project describes a user-space stack that converts IP packets into TCP streams and UDP datagrams, exposes packet input/output, and lists Android among its supported targets. It is dual-licensed MIT/Apache-2.0. This makes it a more suitable first prototype to evaluate than adopting a whole unrelated VPN application.
+
+This is a **prototype candidate, not a production dependency decision**. The underlying smoltcp project documents TCP limitations, including no congestion control and no selective acknowledgements. Those limitations can affect performance and behavior on real internet paths. Before adoption, pin an exact version, inspect its transitive dependencies and license files, test Android arm64 builds, and measure memory/CPU under multiple simultaneous peers.
+
+The prototype must connect the authenticated WireGuard peer address to the stack's packet interface, dispatch accepted TCP streams and UDP datagrams to outbound sockets, and construct replies only for the owning peer. Android's network binding APIs should select the home Wi-Fi network for egress; if a VPN service is active on that phone, outbound sockets must also be protected from VPN capture. DNS must be handled explicitly rather than relying on an implicit resolver path.
+
+Do not add this crate to Cargo.toml yet. First implement a dependency-free flow-policy contract and host-side tests for peer ownership, destination policy, flow limits, expiry, and return-path isolation. Then build a separate throwaway spike to validate the candidate library and Android socket behavior. Promote it into the app only if the spike passes.
