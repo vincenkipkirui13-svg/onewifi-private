@@ -62,7 +62,6 @@ BEGIN
   FROM home_gateway_leases l
   WHERE l.owner_id = p_owner_id
     AND l.status = 'active'
-    AND l.lease_expires_at > now()
   FOR UPDATE;
 
   -- Retire the old gateway's assignments before granting the replacement.
