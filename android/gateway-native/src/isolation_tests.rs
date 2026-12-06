@@ -1,0 +1,106 @@
+//! Regression tests for cross-peer tunnel-address isolation.
+use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use boringtun::noise::{Tunn, TunnResult};
+use boringtun::x25519::{PublicKey, StaticSecret};
+use std::net::SocketAddr;
+
+fn keypair(seed: u8) -> (String, String) {
+    let private = StaticSecret::from([seed; 32]);
+    let public = PublicKey::from(&private);
+    (STANDARD.encode(private.to_bytes()), STANDARD.encode(public.as_bytes()))
+}
+
+fn establish_peer(
+    registry: &mut MultiPeerSessionRegistry,
+    remote_private: &str,
+    gateway_public: &str,
+    source: SocketAddr,
+) -> Tunn {
+    let private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
+    let public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
+    let mut remote = Tunn::new(
+        StaticSecret::from(private_bytes),
+        PublicKey::from(public_bytes),
+        None,
+        None,
+        17,
+        None,
+    ).unwrap();
+
+    let mut initiation_buffer = [0u8; 256];
+    let initiation = match remote.format_handshake_initiation(&mut initiation_buffer, false) {
+        TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+        other => panic!("Expected handshake initiation, got {other:?}"),
+    };
+    let response = registry.process_datagram(source, &initiation);
+    let GatewayPacketResult::SendToNetwork { packets, endpoint, .. } = response else {
+        panic!("Expected gateway handshake response.");
+    };
+    assert_eq!(endpoint, source);
+    let mut output = [0u8; 512];
+    for packet in packets {
+        let _ = remote.decapsulate(Some(source.ip()), &packet, &mut output);
+    }
+    remote
+}
+
+fn send_inner(
+    remote: &mut Tunn,
+    registry: &mut MultiPeerSessionRegistry,
+    source: SocketAddr,
+    claimed_source: [u8; 4],
+) -> GatewayPacketResult {
+    let mut inner = vec![0u8; 20];
+    inner[0] = 0x45;
+    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[8] = 64;
+    inner[9] = 1;
+    inner[12..16].copy_from_slice(&claimed_source);
+    inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    let mut encrypted_buffer = [0u8; 256];
+    let encrypted = match remote.encapsulate(&inner, &mut encrypted_buffer) {
+        TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+        other => panic!("Expected encrypted peer packet, got {other:?}"),
+    };
+    registry.process_datagram(source, &encrypted)
+}
+
+#[test]
+fn one_peer_cannot_claim_another_peers_tunnel_address_or_endpoint() {
+    let (gateway_private, gateway_public) = keypair(91);
+    let (a_private, a_public) = keypair(92);
+    let (b_private, b_public) = keypair(93);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&a_public, "10.77.0.2").unwrap();
+    registry.add_peer(&b_public, "10.77.0.3").unwrap();
+
+    let a_endpoint = SocketAddr::from(([192, 0, 2, 21], 41001));
+    let b_endpoint = SocketAddr::from(([192, 0, 2, 22], 41002));
+    let mut peer_a = establish_peer(&mut registry, &a_private, &gateway_public, a_endpoint);
+    let mut peer_b = establish_peer(&mut registry, &b_private, &gateway_public, b_endpoint);
+
+    // Peer A is cryptographically valid, but its inner source must belong to A.
+    assert_eq!(
+        send_inner(&mut peer_a, &mut registry, a_endpoint, [10, 77, 0, 3]),
+        GatewayPacketResult::Dropped
+    );
+    assert_eq!(registry.peer_endpoint(&a_public), None);
+    assert_eq!(registry.peer_endpoint(&b_public), None);
+
+    // Each peer can still use only its own assigned address and endpoint.
+    assert!(matches!(
+        send_inner(&mut peer_b, &mut registry, b_endpoint, [10, 77, 0, 3]),
+        GatewayPacketResult::DecapsulatedIpv4 { .. }
+    ));
+    assert_eq!(registry.peer_endpoint(&b_public), Some(b_endpoint));
+    assert_eq!(registry.peer_endpoint(&a_public), None);
+
+    assert!(matches!(
+        send_inner(&mut peer_a, &mut registry, a_endpoint, [10, 77, 0, 2]),
+        GatewayPacketResult::DecapsulatedIpv4 { .. }
+    ));
+    assert_eq!(registry.peer_endpoint(&a_public), Some(a_endpoint));
+    assert_eq!(registry.peer_endpoint(&b_public), Some(b_endpoint));
+}
