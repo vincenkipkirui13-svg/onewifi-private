@@ -137,7 +137,7 @@ mod tests {
             registry.add_peer(&remote_public, "10.77.0.2").unwrap();
             registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
             registry
-        }, shutdown_rx, None, Arc::clone(&listener_status))));
+        }, shutdown_rx, None, Arc::clone(&listener_status)));
 
         let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
         let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
