@@ -229,7 +229,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     #[cfg(not(target_os = "android"))]
     let _subscriber_guard = tracing::subscriber::set_default(tracing_subscriber::registry());
 
-    let probe = config.udp_probe.take().and_then(|value| {
+    let probe = config.udp_probe.take().and_then(|mut value| {
         let challenge_id = parse_uuid_bytes(&value.challenge_id)?;
         let mut secret_text = std::mem::take(&mut value.secret);
         let mut secret_vec = URL_SAFE_NO_PAD.decode(&secret_text).ok()?;
