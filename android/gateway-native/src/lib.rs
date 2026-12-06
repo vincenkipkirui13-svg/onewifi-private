@@ -14,6 +14,9 @@ pub mod multi_peer;
 pub mod udp_probe;
 pub mod udp_listener;
 
+#[cfg(test)]
+mod isolation_tests;
+
 use multi_peer::MultiPeerSessionRegistry;
 
 struct GatewayInstance {
