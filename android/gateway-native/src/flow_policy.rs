@@ -130,6 +130,14 @@ impl FlowPolicy {
         before - self.flows.len()
     }
 
+    /// Remove every flow owned by a peer after its assignment is revoked.
+    /// This prevents late return packets from being delivered to a removed peer.
+    pub fn revoke_peer(&mut self, peer_id: &str) -> usize {
+        let before = self.flows.len();
+        self.flows.retain(|_, record| record.peer_id != peer_id);
+        before - self.flows.len()
+    }
+
     pub fn len(&self) -> usize {
         self.flows.len()
     }
@@ -332,6 +340,45 @@ mod tests {
         assert!(policy.authorize_return(&wrong_peer_reply, now).is_err());
         assert!(policy.authorize_return(&wrong_port_reply, now).is_err());
         assert_eq!(policy.len(), 1);
+    }
+
+    #[test]
+    fn revoking_a_peer_removes_all_owned_flows_but_preserves_other_peers() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+        let a_udp = packet(17, A_IP, SERVER_IP, 49000, 53);
+        let a_tcp = packet(6, A_IP, SERVER_IP, 49001, 443);
+        let b_udp = packet(17, B_IP, SERVER_IP, 49002, 53);
+        policy.authorize_outbound(PEER_A, A_IP, &a_udp, now).unwrap();
+        policy.authorize_outbound(PEER_A, A_IP, &a_tcp, now).unwrap();
+        policy.authorize_outbound(PEER_B, B_IP, &b_udp, now).unwrap();
+
+        assert_eq!(policy.revoke_peer(PEER_A), 2);
+        assert_eq!(policy.revoke_peer(PEER_A), 0);
+        assert_eq!(policy.len(), 1);
+        assert!(policy.authorize_return(
+            &packet(17, SERVER_IP, A_IP, 53, 49000), now
+        ).is_err());
+        assert_eq!(policy.authorize_return(
+            &packet(17, SERVER_IP, B_IP, 53, 49002), now
+        ).unwrap(), PEER_B);
+    }
+
+    #[test]
+    fn tcp_flows_expire_after_idle_timeout_and_activity_refreshes_expiry() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let outbound = packet(6, A_IP, SERVER_IP, 50000, 443);
+        let reply = packet(6, SERVER_IP, A_IP, 443, 50000);
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+
+        let refreshed = now + TCP_IDLE_TIMEOUT - Duration::from_secs(10);
+        assert_eq!(policy.authorize_return(&reply, refreshed).unwrap(), PEER_A);
+        let before_expiry = refreshed + TCP_IDLE_TIMEOUT - Duration::from_secs(1);
+        assert_eq!(policy.expire(before_expiry), 0);
+        let after_expiry = refreshed + TCP_IDLE_TIMEOUT + Duration::from_secs(1);
+        assert_eq!(policy.expire(after_expiry), 1);
+        assert!(policy.authorize_return(&reply, after_expiry).is_err());
     }
 
     #[test]
