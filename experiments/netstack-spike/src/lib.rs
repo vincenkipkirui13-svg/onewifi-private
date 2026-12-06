@@ -88,10 +88,10 @@ mod tests {
     fn direct_smoltcp_fixed_socket_storage_has_a_hard_capacity() {
         use smoltcp::iface::{SocketSet, SocketStorage};
 
-        // The fixed backing slice prevents SocketSet from growing its storage.
-        // Admission must be checked before SocketSet::add because add() panics
-        // when fixed storage is full.
-        let mut storage: [SocketStorage<'static>; MAX_DIRECT_TCP_SOCKETS] =
+        // Keep the socket-storage lifetime local to this test. A 'static
+        // annotation would incorrectly require this stack-local array itself
+        // to be borrowed for the lifetime of the process.
+        let mut storage: [SocketStorage<'_>; MAX_DIRECT_TCP_SOCKETS] =
             std::array::from_fn(|_| SocketStorage::EMPTY);
         let socket_set = SocketSet::new(&mut storage[..]);
         assert_eq!(
