@@ -158,7 +158,7 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
 
     let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-    if source.is_unspecified() || source.is_multicast()
+    if source.is_unspecified() || source.is_multicast() || source == Ipv4Addr::BROADCAST
         || destination.is_unspecified() || destination.is_multicast()
         || destination == Ipv4Addr::BROADCAST
     {
@@ -215,7 +215,8 @@ mod tests {
         let transport_len = if protocol == 6 { 20 } else { 8 };
         let mut bytes = vec![0u8; 20 + transport_len];
         bytes[0] = 0x45;
-        bytes[2..4].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        let packet_len = bytes.len() as u16;
+        bytes[2..4].copy_from_slice(&packet_len.to_be_bytes());
         bytes[8] = 64;
         bytes[9] = protocol;
         bytes[12..16].copy_from_slice(&source.octets());
