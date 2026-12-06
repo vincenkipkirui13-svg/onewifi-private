@@ -119,6 +119,9 @@ mod tests {
         };
         assert_eq!(udp_header.source_port, 53);
         assert_eq!(udp_header.destination_port, 41000);
-        assert_eq!(parsed.payload, response);
+        assert!(
+            matches!(parsed.payload, etherparse::PayloadSlice::Udp(payload) if payload == response),
+            "emitted UDP payload must match the response bytes"
+        );
     }
 }
