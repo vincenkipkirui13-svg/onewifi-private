@@ -75,7 +75,7 @@ internal class GatewayForegroundService : Service() {
             activeNativeHandle = handle
             lastStatusMessage = "Starting experimental UDP listener…"
             NativeGatewayBridge.configure(handle, config)
-            val listenPort = Regex("""(?m)^\\s*bind_ip_port\\s*=\\s*"0\\.0\\.0\\.0:(\\d+)"\\s*$""")
+            val listenPort = Regex("""(?m)^\s*bind_ip_port\s*=\s*"0\.0\.0\.0:(\d+)"\s*$""")
                 .find(config)?.groupValues?.get(1)?.toIntOrNull()
                 ?: throw IllegalArgumentException("Gateway listener address is invalid.")
             val socketFd = HomeGatewayUdpSocketFactory(this).createDetachedFileDescriptor(listenPort)
