@@ -269,7 +269,7 @@ fn removing_peer_revokes_its_live_flow_state_without_affecting_other_peers() {
         send_raw_inner(&mut peer_b, &mut registry, b_endpoint, &udp_inner([10, 77, 0, 3], 51002)),
         GatewayPacketResult::DecapsulatedIpv4 {
             packet: udp_inner([10, 77, 0, 3], 51002),
-            destination: "1.1.1.1".parse().unwrap(),
+            destination: "10.77.0.3".parse().unwrap(),
         }
     );
     assert_eq!(registry.flow_count(), 1);
