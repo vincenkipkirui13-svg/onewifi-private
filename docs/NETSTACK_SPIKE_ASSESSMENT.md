@@ -32,8 +32,9 @@ Not solved by this crate:
 1. The crate requires Rust 1.91. Current CI uses the stable Rust toolchain; the spike records the actual compiler version and must fail clearly below 1.91.
 2. Android arm64 is listed as supported, but upstream says only popular targets are mainly tested. Cross-compilation is necessary, not sufficient; real-device testing remains required.
 3. smoltcp documents TCP limitations including no congestion control, no SACK, and no packetization-layer path MTU discovery. These are material performance and reliability concerns for a general internet tunnel.
-4. Audit exact release source, transitive dependencies, license files, open issues, and maintenance activity before pinning or shipping.
-5. Android egress must be explicit. Where a VpnService owns the relevant sockets, use its protect mechanism to prevent tunnel recursion; bind sockets to the selected Android Network when Wi-Fi selection is required. Check every return value and fail closed. Do not assume protect() is available from an unrelated service context.
+4. **Resource-exhaustion concern found in upstream TCP path:** the reviewed implementation uses unbounded Tokio channels for accepted TCP streams and socket creation, plus a dynamically growing TCP socket map. The per-socket buffers are configurable, but the number of simultaneous connections is not bounded by the exposed builder API. This is not acceptable for ONEWIFI's untrusted peer traffic until ONEWIFI adds a strict admission/concurrency cap or a different implementation is selected. The isolated spike must stress connection floods and demonstrate a hard global cap before promotion.
+5. Audit exact release source, transitive dependencies, license files, open issues, and maintenance activity before pinning or shipping.
+6. Android egress must be explicit. Where a VpnService owns the relevant sockets, use its protect mechanism to prevent tunnel recursion; bind sockets to the selected Android Network when Wi-Fi selection is required. Check every return value and fail closed. Do not assume protect() is available from an unrelated service context.
 
 ## Isolated spike scope
 
@@ -49,6 +50,6 @@ Keep the experiment separate from `android/gateway-native/Cargo.toml` and the pr
 
 ## Promotion gate
 
-Only consider integration after all spike tests pass, the exact dependency tree and licenses are reviewed, TCP limitations are accepted or another stack is chosen, and Android socket behavior is verified on a real device. Any later production integration must retain ONEWIFI's existing per-peer flow authorization and revocation checks.
+Only consider integration after all spike tests pass, the exact dependency tree and licenses are reviewed, TCP limitations are accepted or another stack is chosen, the TCP concurrency cap is proven, and Android socket behavior is verified on a real device. Any later production integration must retain ONEWIFI's existing per-peer flow authorization and revocation checks.
 
 Until then, the UDP listener continues to discard authenticated inner packets. ONEWIFI does not yet provide remote internet access through the home phone.
