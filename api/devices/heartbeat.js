@@ -24,15 +24,7 @@ export default async function handler(req, res) {
       WHERE id = ${device.id}::uuid
         AND owner_id = ${device.owner_id}
         AND status = 'active'
-      RETURNING id, status,
-        (is_home_gateway AND EXISTS (
-          SELECT 1 FROM home_gateway_leases l
-          WHERE l.owner_id = registered_devices.owner_id
-            AND l.device_id = registered_devices.id
-            AND l.status = 'active'
-            AND l.lease_expires_at > now()
-        )) AS is_home_gateway,
-        last_seen_at
+      RETURNING id, status, last_seen_at
     `;
 
     if (!updated.length) {
@@ -44,23 +36,21 @@ export default async function handler(req, res) {
       });
     }
 
-    const current = updated[0];
-    if (current.is_home_gateway) {
-      // Renew the lease and publish heartbeat status in one SQL statement.
-      // This closes a handover race: if another phone claims the gateway first,
-      // the UPDATE returns no row and the former phone cannot overwrite the new
-      // gateway's online status.
-      const endpointMetadata = JSON.stringify({ transportReady: false });
-      await sql`
-        WITH renewed AS (
-          UPDATE home_gateway_leases
-          SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
-          WHERE owner_id = ${device.owner_id}
-            AND device_id = ${device.id}::uuid
-            AND status = 'active'
-            AND lease_expires_at > now()
-          RETURNING owner_id, device_id
-        )
+    // Renew only if this device is still the active, unexpired lease holder.
+    // Publishing gateway status from the same CTE prevents a replaced phone
+    // from marking itself online after a handover.
+    const endpointMetadata = JSON.stringify({ transportReady: false });
+    const leaseRows = await sql`
+      WITH renewed AS (
+        UPDATE home_gateway_leases
+        SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
+        WHERE owner_id = ${device.owner_id}
+          AND device_id = ${device.id}::uuid
+          AND status = 'active'
+          AND lease_expires_at > now()
+        RETURNING owner_id, device_id
+      ),
+      published AS (
         INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
         SELECT owner_id, device_id, 'online', ${endpointMetadata}::jsonb, now(), now()
         FROM renewed
@@ -75,17 +65,29 @@ export default async function handler(req, res) {
           END,
           last_heartbeat_at = now(),
           updated_at = now()
-      `;
-      // The heartbeat is not proof that an inbound UDP endpoint is reachable.
-      // It never asserts transportReady; only the private verifier may do so.
-    }
+        RETURNING owner_id
+      )
+      SELECT EXISTS (
+        SELECT 1
+        FROM home_gateway_leases l
+        WHERE l.owner_id = ${device.owner_id}
+          AND l.device_id = ${device.id}::uuid
+          AND l.status = 'active'
+          AND l.lease_expires_at > now()
+      ) AS is_home_gateway
+    `;
+
+    // This final lease read is authoritative for the response. It handles a
+    // handover that occurs between the device heartbeat update and lease
+    // renewal, so Android is not told to keep acting as a replaced gateway.
+    const isHomeGateway = leaseRows[0]?.is_home_gateway === true;
 
     return json(res, 200, {
       authenticated: true,
       approved: true,
-      deviceId: current.id,
+      deviceId: updated[0].id,
       connectionStatus: 'online',
-      isHomeGateway: current.is_home_gateway,
+      isHomeGateway,
       vpnReady: false,
       heartbeatIntervalSeconds: 30
     });
