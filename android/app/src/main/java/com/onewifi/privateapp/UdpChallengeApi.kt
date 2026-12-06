@@ -56,7 +56,7 @@ class UdpChallengeApi {
                 verifierPort = json.optInt("verifierPort", -1),
                 expiresAt = json.optString("expiresAt")
             )
-            require(challenge.challengeId.matches(Regex("^[0-9a-fA-F-]{36}$"))) {
+            require(challenge.challengeId.matches(Regex("^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$"))) {
                 "UDP verifier returned an invalid challenge ID."
             }
             require(challenge.secret.matches(Regex("^[A-Za-z0-9_-]{43}$"))) {
