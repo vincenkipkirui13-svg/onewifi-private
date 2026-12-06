@@ -9,7 +9,7 @@ const json = (res, status, body) => {
 };
 
 function authorized(req) {
-  const supplied = String(req.headers.authorization || '').replace(/^Bearer\\s+/i, '');
+  const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const expected = String(process.env.ONEWIFI_OWNER_SECRET || '');
   const a = Buffer.from(supplied);
   const b = Buffer.from(expected);
