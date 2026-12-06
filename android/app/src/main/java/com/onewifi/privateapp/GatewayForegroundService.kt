@@ -18,8 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * Configuration is passed in memory from the foreground Activity; it is never
  * placed in an Intent extra, persisted, or logged because it contains a private key.
- * The native UDP listener is experimental; no caller currently starts it with a
- * verified multi-peer configuration, and no inner traffic is forwarded yet.
+ * The native UDP listener is experimental and can be started from the home-mode
+ * screen with a short-lived verifier challenge. No inner traffic is forwarded yet.
  */
 internal class GatewayForegroundService : Service() {
     private val worker = Executors.newSingleThreadExecutor()
@@ -145,7 +145,7 @@ internal class GatewayForegroundService : Service() {
         return builder
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle("ONEWIFI gateway")
-            .setContentText("Experimental gateway engine is active. Traffic readiness is not verified.")
+            .setContentText("Experimental gateway engine starting. Traffic readiness is not verified.")
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
