@@ -32,28 +32,23 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     const MAX_DIRECT_TCP_SOCKETS: usize = 4;
+    const DIRECT_TCP_RX_BYTES: usize = 1024;
+    const DIRECT_TCP_TX_BYTES: usize = 1024;
 
-    #[derive(Debug)]
-    struct TcpAdmission {
-        active: usize,
-    }
+    fn try_add_direct_tcp_socket<'a>(
+        sockets: &mut smoltcp::iface::SocketSet<'a>,
+    ) -> Option<smoltcp::iface::SocketHandle> {
+        use smoltcp::socket::tcp;
 
-    impl TcpAdmission {
-        fn new() -> Self {
-            Self { active: 0 }
+        // SocketSet::add panics when fixed storage is full. Check the actual
+        // occupied slot count first; never call add beyond the hard limit.
+        if sockets.iter().count() >= MAX_DIRECT_TCP_SOCKETS {
+            return None;
         }
 
-        fn try_acquire(&mut self) -> bool {
-            if self.active >= MAX_DIRECT_TCP_SOCKETS {
-                return false;
-            }
-            self.active += 1;
-            true
-        }
-
-        fn release(&mut self) {
-            self.active = self.active.saturating_sub(1);
-        }
+        let rx = tcp::SocketBuffer::new(vec![0; DIRECT_TCP_RX_BYTES]);
+        let tx = tcp::SocketBuffer::new(vec![0; DIRECT_TCP_TX_BYTES]);
+        Some(sockets.add(tcp::Socket::new(rx, tx)))
     }
 
     fn udp_ipv4_packet(
@@ -85,34 +80,37 @@ mod tests {
     }
 
     #[test]
-    fn direct_smoltcp_fixed_socket_storage_has_a_hard_capacity() {
+    fn direct_smoltcp_fixed_storage_enforces_real_tcp_socket_limit_and_reuses_slot() {
         use smoltcp::iface::{SocketSet, SocketStorage};
 
-        // Keep the socket-storage lifetime local to this test. A 'static
-        // annotation would incorrectly require this stack-local array itself
-        // to be borrowed for the lifetime of the process.
         let mut storage: [SocketStorage<'_>; MAX_DIRECT_TCP_SOCKETS] =
             std::array::from_fn(|_| SocketStorage::EMPTY);
-        let socket_set = SocketSet::new(&mut storage[..]);
-        assert_eq!(
-            socket_set.iter().count(),
-            0,
-            "new fixed-capacity socket set must start empty"
-        );
-    }
+        let mut sockets = SocketSet::new(&mut storage[..]);
 
-    #[test]
-    fn direct_tcp_admission_rejects_at_global_limit_and_reuses_released_slot() {
-        let mut admission = TcpAdmission::new();
-
+        let mut handles = Vec::with_capacity(MAX_DIRECT_TCP_SOCKETS);
         for _ in 0..MAX_DIRECT_TCP_SOCKETS {
-            assert!(admission.try_acquire());
+            handles.push(
+                try_add_direct_tcp_socket(&mut sockets)
+                    .expect("socket should be admitted below the global limit"),
+            );
         }
-        assert!(!admission.try_acquire(), "global TCP limit must be enforced");
 
-        admission.release();
-        assert!(admission.try_acquire(), "released capacity should be reusable");
-        assert!(!admission.try_acquire(), "capacity must remain globally bounded");
+        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
+        assert!(
+            try_add_direct_tcp_socket(&mut sockets).is_none(),
+            "a fifth real TCP socket must be rejected before SocketSet::add"
+        );
+        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
+
+        // Removing a socket frees its fixed storage slot. A later connection
+        // can reuse that slot without growing the backing array.
+        let removed = sockets.remove(handles.pop().expect("one admitted handle"));
+        drop(removed);
+        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS - 1);
+
+        try_add_direct_tcp_socket(&mut sockets)
+            .expect("released fixed-storage slot should be reusable");
+        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
     }
 
     #[tokio::test]
