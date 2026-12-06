@@ -139,3 +139,31 @@ fn malformed_decrypted_ipv4_packet_is_dropped_without_pinning_endpoint() {
     );
     assert_eq!(registry.peer_endpoint(&remote_public), None);
 }
+
+
+#[test]
+fn unsupported_ipv6_packet_is_dropped_without_pinning_endpoint() {
+    let (gateway_private, gateway_public) = keypair(111);
+    let (remote_private, remote_public) = keypair(112);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+    let source = SocketAddr::from(([192, 0, 2, 41], 43001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, source);
+
+    // A minimal IPv6 packet. This prototype provisions IPv4 peer addresses only.
+    let mut ipv6 = vec![0u8; 40];
+    ipv6[0] = 0x60;
+    ipv6[6] = 59; // No Next Header.
+    ipv6[7] = 64;
+    ipv6[8] = 0xfd;
+    ipv6[23] = 2;
+    ipv6[24] = 0xfd;
+    ipv6[39] = 1;
+
+    assert_eq!(
+        send_raw_inner(&mut remote, &mut registry, source, &ipv6),
+        GatewayPacketResult::Dropped
+    );
+    assert_eq!(registry.peer_endpoint(&remote_public), None);
+}
