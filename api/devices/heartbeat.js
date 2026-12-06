@@ -46,6 +46,16 @@ export default async function handler(req, res) {
 
     const current = updated[0];
     if (current.is_home_gateway) {
+      // Extend only a still-valid lease owned by this authenticated device.
+      // An expired lease cannot be revived by a delayed heartbeat.
+      await sql`
+        UPDATE home_gateway_leases
+        SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
+        WHERE owner_id = ${device.owner_id}
+          AND device_id = ${device.id}::uuid
+          AND status = 'active'
+          AND lease_expires_at > now()
+      `;
       // A device heartbeat is not proof that an inbound UDP endpoint is
       // reachable. Never trust a client-supplied transportReady assertion.
       // Only the private UDP-verifier callback can promote endpoint metadata;
