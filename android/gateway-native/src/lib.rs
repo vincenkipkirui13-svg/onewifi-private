@@ -145,12 +145,12 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (config, shutdown_rx) = {
+    let (mut config, shutdown_rx) = {
         let mut state = match instance.lock() {
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
         };
-        let Some(mut config) = state.config.take() else {
+        let Some(config) = state.config.take() else {
             return java_string(&mut env, "Configure the gateway before starting it.");
         };
         if state.shutdown.is_some() {
