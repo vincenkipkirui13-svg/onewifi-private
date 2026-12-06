@@ -50,10 +50,17 @@ internal object NativeGatewayBridge {
         check(error == null) { error ?: "Native gateway configuration failed." }
     }
 
-    fun run(handle: Long): String? {
+    fun run(handle: Long, socketFileDescriptor: Int): String? {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
-        return nativeRun(handle)
+        require(socketFileDescriptor >= 0) { "Gateway UDP socket descriptor is invalid." }
+        return try {
+            nativeRun(handle, socketFileDescriptor)
+        } catch (error: UnsatisfiedLinkError) {
+            // If JNI symbol resolution failed, native code never adopted the descriptor.
+            android.os.ParcelFileDescriptor.adoptFd(socketFileDescriptor).close()
+            throw error
+        }
     }
 
     fun status(handle: Long): String {
@@ -76,7 +83,7 @@ internal object NativeGatewayBridge {
 
     private external fun nativeCreate(): Long
     private external fun nativeSetConfig(handle: Long, tomlConfig: String): String?
-    private external fun nativeRun(handle: Long): String?
+    private external fun nativeRun(handle: Long, socketFileDescriptor: Int): String?
     private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)

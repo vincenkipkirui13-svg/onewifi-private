@@ -75,8 +75,12 @@ internal class GatewayForegroundService : Service() {
             activeNativeHandle = handle
             lastStatusMessage = "Starting experimental UDP listener…"
             NativeGatewayBridge.configure(handle, config)
-            // The native call blocks until stop() is requested or the engine exits.
-            val failure = NativeGatewayBridge.run(handle)
+            val listenPort = Regex("""(?m)^\\s*bind_ip_port\\s*=\\s*"0\\.0\\.0\\.0:(\\d+)"\\s*$""")
+                .find(config)?.groupValues?.get(1)?.toIntOrNull()
+                ?: throw IllegalArgumentException("Gateway listener address is invalid.")
+            val socketFd = HomeGatewayUdpSocketFactory(this).createDetachedFileDescriptor(listenPort)
+            // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
+            val failure = NativeGatewayBridge.run(handle, socketFd)
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
                 android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")

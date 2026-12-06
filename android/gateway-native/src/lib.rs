@@ -1,11 +1,12 @@
 use jni::objects::{JObject, JString};
-use jni::sys::{jlong, jstring};
+use jni::sys::{jint, jlong, jstring};
 use jni::JNIEnv;
 use std::net::SocketAddr;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use zeroize::Zeroize;
 use std::ptr::null_mut;
+use std::os::fd::FromRawFd;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex};
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
@@ -159,7 +160,14 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     mut env: JNIEnv,
     _this: JObject,
     handle: jlong,
+    socket_fd: jint,
 ) -> jstring {
+    if socket_fd < 0 {
+        return java_string(&mut env, "Gateway UDP socket descriptor is invalid.");
+    }
+    // Adopt the descriptor immediately. This owner closes it on every early return
+    // until it is moved into Tokio's UdpSocket below.
+    let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(socket_fd) };
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
@@ -201,6 +209,12 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway peer configuration could not be loaded.");
         }
+    }
+
+    if std_socket.set_nonblocking(true).is_err() {
+        if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+        status.store(4, Ordering::Release);
+        return java_string(&mut env, "Could not prepare the home UDP socket.");
     }
 
     // Blocking JNI method: called only from the dedicated foreground-service worker.
@@ -247,13 +261,27 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             verifier_endpoint: value.verifier_address,
         })
     });
-    let result = runtime.block_on(udp_listener::run_udp_listener(
-        config.bind_ip_port,
-        registry,
-        shutdown_rx,
-        probe,
-        Arc::clone(&status),
-    ));
+    let expected_port = config.bind_ip_port.port();
+    let result = runtime.block_on(async move {
+        let socket = match tokio::net::UdpSocket::from_std(std_socket) {
+            Ok(socket) => socket,
+            Err(error) => return Err(error),
+        };
+        let local_address = socket.local_addr()?;
+        if local_address.port() != expected_port {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Android UDP socket port does not match gateway configuration.",
+            ));
+        }
+        udp_listener::run_udp_listener_on_socket(
+            socket,
+            registry,
+            shutdown_rx,
+            probe,
+            Arc::clone(&status),
+        ).await
+    });
 
     if let Ok(mut state) = instance.lock() { state.shutdown = None; }
     match result {

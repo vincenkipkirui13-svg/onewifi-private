@@ -31,15 +31,26 @@ impl Drop for UdpProbeConfig {
     }
 }
 
-/// Bind one UDP socket, process packets serially, and stop when shutdown is signalled.
+/// Bind a socket for host-side tests, then run the shared listener implementation.
 pub async fn run_udp_listener(
     bind_address: SocketAddr,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+) -> io::Result<()> {
+    let socket = UdpSocket::bind(bind_address).await?;
+    run_udp_listener_on_socket(socket, registry, shutdown, probe, status).await
+}
+
+/// Run the shared listener on a socket already bound by the Android network layer.
+pub async fn run_udp_listener_on_socket(
+    socket: UdpSocket,
     mut registry: MultiPeerSessionRegistry,
     mut shutdown: oneshot::Receiver<()>,
     mut probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
-    let socket = UdpSocket::bind(bind_address).await?;
     status.store(2, Ordering::Release);
     if let Some(config) = probe.as_ref() {
         let registration = registration_frame(config.challenge_id);
