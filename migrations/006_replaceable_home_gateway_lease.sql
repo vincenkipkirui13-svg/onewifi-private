@@ -149,3 +149,62 @@ BEGIN
   RETURN true;
 END;
 $$;
+
+
+-- Revoke a device and retire its gateway role under the same per-owner lock
+-- used by activation. This prevents a concurrent claim from reviving a device
+-- while its credentials and gateway assignments are being revoked.
+CREATE OR REPLACE FUNCTION onewifi_revoke_device(
+  p_owner_id text,
+  p_device_id uuid
+)
+RETURNS TABLE (
+  revoked_device_id uuid,
+  revoked_device_name text
+)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+  v_device_name text;
+BEGIN
+  PERFORM pg_advisory_xact_lock(hashtextextended('onewifi-home-gateway:' || p_owner_id, 0));
+
+  SELECT d.device_name
+    INTO v_device_name
+  FROM registered_devices d
+  WHERE d.id = p_device_id
+    AND d.owner_id = p_owner_id
+    AND d.status <> 'revoked'
+  FOR UPDATE;
+
+  IF v_device_name IS NULL THEN
+    RETURN;
+  END IF;
+
+  UPDATE registered_devices
+     SET status = 'revoked', is_home_gateway = false
+   WHERE id = p_device_id AND owner_id = p_owner_id;
+
+  UPDATE device_credentials
+     SET revoked_at = COALESCE(revoked_at, now())
+   WHERE device_id = p_device_id AND owner_id = p_owner_id;
+
+  UPDATE home_gateway_leases
+     SET status = 'released', lease_expires_at = NULL, updated_at = now()
+   WHERE owner_id = p_owner_id
+     AND device_id = p_device_id
+     AND status = 'active';
+
+  UPDATE gateway_status
+     SET status = 'offline', updated_at = now()
+   WHERE owner_id = p_owner_id AND device_id = p_device_id;
+
+  UPDATE wireguard_peer_assignments
+     SET status = 'revoked', updated_at = now()
+   WHERE owner_id = p_owner_id
+     AND (remote_device_id = p_device_id OR gateway_device_id = p_device_id)
+     AND status <> 'revoked';
+
+  RETURN QUERY SELECT p_device_id, v_device_name;
+END;
+$$;
