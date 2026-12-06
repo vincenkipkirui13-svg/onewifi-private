@@ -72,9 +72,12 @@ internal class GatewayForegroundService : Service() {
             check(!stopping.get()) { "Gateway start was cancelled." }
             handle = NativeGatewayBridge.create()
             nativeHandle = handle
+            activeNativeHandle = handle
+            lastStatusMessage = "Starting experimental UDP listener…"
             NativeGatewayBridge.configure(handle, config)
             // The native call blocks until stop() is requested or the engine exits.
             val failure = NativeGatewayBridge.run(handle)
+            lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
                 android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")
             }
@@ -83,6 +86,7 @@ internal class GatewayForegroundService : Service() {
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
             nativeHandle = 0L
+            activeNativeHandle = 0L
             if (handle != 0L) {
                 try {
                     NativeGatewayBridge.destroy(handle)
@@ -152,6 +156,21 @@ internal class GatewayForegroundService : Service() {
     }
 
     companion object {
+        @Volatile
+        private var activeNativeHandle: Long = 0L
+        @Volatile
+        private var lastStatusMessage: String = "Experimental UDP listener has not been started."
+
+        fun statusMessage(): String {
+            val handle = activeNativeHandle
+            if (handle == 0L) return lastStatusMessage
+            return try {
+                NativeGatewayBridge.status(handle).also { lastStatusMessage = it }
+            } catch (_: Exception) {
+                "Status unavailable — gateway engine may have stopped."
+            }
+        }
+
         private const val TAG = "ONEWIFI-Gateway"
         private const val CHANNEL_ID = "onewifi_gateway"
         private const val NOTIFICATION_ID = 7301

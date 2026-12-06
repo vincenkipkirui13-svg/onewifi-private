@@ -6,7 +6,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use zeroize::Zeroize;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex};
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
@@ -20,6 +20,7 @@ struct GatewayInstance {
     config: Option<GatewayConfig>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     stop_requested: bool,
+    status: Arc<AtomicU8>,
 }
 
 #[derive(serde::Deserialize)]
@@ -74,6 +75,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCre
         config: None,
         shutdown: None,
         stop_requested: false,
+        status: Arc::new(AtomicU8::new(0)),
     }))) as usize as jlong
 }
 
@@ -145,7 +147,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (mut config, shutdown_rx) = {
+    let (mut config, shutdown_rx, status) = {
         let mut state = match instance.lock() {
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
@@ -157,23 +159,27 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             return java_string(&mut env, "Gateway engine is already running.");
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let status = Arc::clone(&state.status);
+        status.store(1, Ordering::Release);
         state.shutdown = Some(shutdown_tx);
         if state.stop_requested {
             if let Some(sender) = state.shutdown.take() { let _ = sender.send(()); }
         }
-        (config, shutdown_rx)
+        (config, shutdown_rx, status)
     };
 
     let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
         Ok(registry) => registry,
         Err(_) => {
             if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway private key is invalid.");
         }
     };
     for peer in config.peers {
         if registry.add_peer(&peer.public_key, &peer.assigned_address).is_err() {
             if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway peer configuration could not be loaded.");
         }
     }
@@ -187,6 +193,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         Ok(runtime) => runtime,
         Err(_) => {
             if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            status.store(4, Ordering::Release);
             return java_string(&mut env, "Could not create the native gateway runtime.");
         }
     };
@@ -197,6 +204,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             Ok(layer) => layer,
             Err(_) => {
                 if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+                status.store(4, Ordering::Release);
                 return java_string(&mut env, "Could not initialize native gateway logging.");
             }
         };
@@ -225,15 +233,18 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         registry,
         shutdown_rx,
         probe,
+        Arc::clone(&status),
     ));
 
     if let Ok(mut state) = instance.lock() { state.shutdown = None; }
     match result {
         Ok(()) => {
+            status.store(3, Ordering::Release);
             info!("Shared WireGuard UDP listener stopped.");
             null_mut()
         }
         Err(error_value) => {
+            status.store(4, Ordering::Release);
             error!("Shared WireGuard UDP listener failed: {error_value}");
             java_string(&mut env, "Gateway UDP listener failed. Check protected diagnostics.")
         }
@@ -257,6 +268,29 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSto
         let _ = shutdown.send(());
     }
     null_mut()
+}
+
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeStatus(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 { return java_string(&mut env, "Stopped"); }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let state = match instance.lock() {
+        Ok(state) => state,
+        Err(_) => return java_string(&mut env, "Status unavailable"),
+    };
+    let message = match state.status.load(Ordering::Acquire) {
+        1 => "Starting",
+        2 => "Listening — UDP socket bound; public endpoint not yet verified",
+        3 => "Stopped",
+        4 => "Failed — check protected diagnostics",
+        _ => "Idle",
+    };
+    java_string(&mut env, message)
 }
 
 #[no_mangle]

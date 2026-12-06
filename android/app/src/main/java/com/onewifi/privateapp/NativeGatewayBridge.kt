@@ -56,6 +56,12 @@ internal object NativeGatewayBridge {
         return nativeRun(handle)
     }
 
+    fun status(handle: Long): String {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        return nativeStatus(handle)
+    }
+
     fun stop(handle: Long) {
         if (handle == 0L || !loadLibrary()) return
         val error = nativeStop(handle)
@@ -71,6 +77,7 @@ internal object NativeGatewayBridge {
     private external fun nativeCreate(): Long
     private external fun nativeSetConfig(handle: Long, tomlConfig: String): String?
     private external fun nativeRun(handle: Long): String?
+    private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)
 }

@@ -59,6 +59,7 @@ class MainActivity : ComponentActivity() {
     private var joinMessage by mutableStateOf("")
     private var joining by mutableStateOf(false)
     private var heartbeatJob: Job? = null
+    private var gatewayStatusJob: Job? = null
     private var isHomeGateway by mutableStateOf(false)
     private var isApprovedRemoteDevice by mutableStateOf(false)
     private var remoteProvisioningBusy by mutableStateOf(false)
@@ -116,6 +117,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        gatewayStatusJob?.cancel()
+        gatewayStatusJob = lifecycleScope.launch {
+            while (isActive) {
+                gatewayEngineMessage = GatewayForegroundService.statusMessage()
+                delay(750)
+            }
+        }
         heartbeatJob?.cancel()
         heartbeatJob = lifecycleScope.launch {
             while (isActive) {
@@ -149,6 +157,8 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         heartbeatJob?.cancel()
         heartbeatJob = null
+        gatewayStatusJob?.cancel()
+        gatewayStatusJob = null
         super.onStop()
     }
 
@@ -254,7 +264,7 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 GatewayForegroundService.start(this@MainActivity, config)
-                gatewayEngineMessage = "The experimental UDP listener start was requested with ${queue.peers.size} peer(s). Waiting for the verifier callback is not yet displayed here. No internet traffic is being forwarded, and peers are not acknowledged as installed."
+                gatewayEngineMessage = "Starting experimental UDP listener for ${queue.peers.size} peer(s)… Socket readiness will be reported below. Endpoint verification and internet forwarding are not confirmed."
             } catch (error: Exception) {
                 gatewayEngineMessage = error.message ?: "Could not prepare the experimental UDP listener."
             } finally {

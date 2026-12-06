@@ -7,6 +7,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::time::Duration;
+use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
@@ -36,8 +37,10 @@ pub async fn run_udp_listener(
     mut registry: MultiPeerSessionRegistry,
     mut shutdown: oneshot::Receiver<()>,
     mut probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
 ) -> io::Result<()> {
     let socket = UdpSocket::bind(bind_address).await?;
+    status.store(2, Ordering::Release);
     if let Some(config) = probe.as_ref() {
         let registration = registration_frame(config.challenge_id);
         socket.send_to(&registration, config.verifier_endpoint).await?;
@@ -132,7 +135,7 @@ mod tests {
             registry.add_peer(&remote_public, "10.77.0.2").unwrap();
             registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
             registry
-        }, shutdown_rx, None));
+        }, shutdown_rx, None, Arc::new(AtomicU8::new(1))));
 
         let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
         let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
@@ -231,6 +234,7 @@ mod tests {
                 secret,
                 verifier_endpoint: verifier_address,
             }),
+            Arc::new(AtomicU8::new(1)),
         ));
 
         let mut packet = [0u8; 256];
@@ -272,7 +276,7 @@ mod tests {
         drop(reservation);
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let listener = tokio::spawn(run_udp_listener(address, registry, shutdown_rx, None));
+        let listener = tokio::spawn(run_udp_listener(address, registry, shutdown_rx, None, Arc::new(AtomicU8::new(1))));
         client.send_to(b"OWF1malformed", address).await.unwrap();
         let mut output = [0u8; 64];
         assert!(timeout(Duration::from_millis(150), client.recv_from(&mut output)).await.is_err());
@@ -287,7 +291,7 @@ mod tests {
         let occupied = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await.unwrap();
         let address = occupied.local_addr().unwrap();
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
-        let result = run_udp_listener(address, registry, shutdown_rx, None).await;
+        let result = run_udp_listener(address, registry, shutdown_rx, None, Arc::new(AtomicU8::new(1))).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     }
 }
