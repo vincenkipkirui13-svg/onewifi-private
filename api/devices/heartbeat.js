@@ -24,7 +24,7 @@ export default async function handler(req, res) {
       WHERE id = ${device.id}::uuid
         AND owner_id = ${device.owner_id}
         AND status = 'active'
-      RETURNING id, status, is_home_gateway, last_seen_at
+      RETURNING id, status,\n        (is_home_gateway AND EXISTS (\n          SELECT 1 FROM home_gateway_leases l\n          WHERE l.owner_id = registered_devices.owner_id\n            AND l.device_id = registered_devices.id\n            AND l.status = 'active'\n            AND l.lease_expires_at > now()\n        )) AS is_home_gateway,\n        last_seen_at
     `;
 
     if (!updated.length) {
