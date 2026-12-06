@@ -32,23 +32,41 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     const MAX_DIRECT_TCP_SOCKETS: usize = 4;
+    const MAX_TCP_SOCKETS_PER_PEER: usize = 2;
     const DIRECT_TCP_RX_BYTES: usize = 1024;
     const DIRECT_TCP_TX_BYTES: usize = 1024;
+    const MAX_DIRECT_TCP_BUFFER_BYTES: usize =
+        MAX_DIRECT_TCP_SOCKETS * (DIRECT_TCP_RX_BYTES + DIRECT_TCP_TX_BYTES);
 
-    fn try_add_direct_tcp_socket<'a>(
+    fn try_add_direct_tcp_socket_for_peer<'a>(
         sockets: &mut smoltcp::iface::SocketSet<'a>,
+        owners: &mut Vec<(smoltcp::iface::SocketHandle, String)>,
+        peer_id: &str,
     ) -> Option<smoltcp::iface::SocketHandle> {
+        use smoltcp::iface::SocketHandle;
         use smoltcp::socket::tcp;
 
-        // SocketSet::add panics when fixed storage is full. Check the actual
-        // occupied slot count first; never call add beyond the hard limit.
-        if sockets.iter().count() >= MAX_DIRECT_TCP_SOCKETS {
+        let peer_count = owners.iter().filter(|(_, owner)| owner == peer_id).count();
+        if peer_count >= MAX_TCP_SOCKETS_PER_PEER
+            || sockets.iter().count() >= MAX_DIRECT_TCP_SOCKETS
+        {
             return None;
         }
 
         let rx = tcp::SocketBuffer::new(vec![0; DIRECT_TCP_RX_BYTES]);
         let tx = tcp::SocketBuffer::new(vec![0; DIRECT_TCP_TX_BYTES]);
-        Some(sockets.add(tcp::Socket::new(rx, tx)))
+        let handle: SocketHandle = sockets.add(tcp::Socket::new(rx, tx));
+        owners.push((handle, peer_id.to_owned()));
+        Some(handle)
+    }
+
+    fn remove_direct_tcp_socket<'a>(
+        sockets: &mut smoltcp::iface::SocketSet<'a>,
+        owners: &mut Vec<(smoltcp::iface::SocketHandle, String)>,
+        handle: smoltcp::iface::SocketHandle,
+    ) {
+        drop(sockets.remove(handle));
+        owners.retain(|(owned_handle, _)| *owned_handle != handle);
     }
 
     fn udp_ipv4_packet(
@@ -80,37 +98,45 @@ mod tests {
     }
 
     #[test]
-    fn direct_smoltcp_fixed_storage_enforces_real_tcp_socket_limit_and_reuses_slot() {
+    fn direct_smoltcp_tcp_sockets_enforce_global_peer_and_memory_limits() {
         use smoltcp::iface::{SocketSet, SocketStorage};
 
         let mut storage: [SocketStorage<'_>; MAX_DIRECT_TCP_SOCKETS] =
             std::array::from_fn(|_| SocketStorage::EMPTY);
         let mut sockets = SocketSet::new(&mut storage[..]);
+        let mut owners = Vec::with_capacity(MAX_DIRECT_TCP_SOCKETS);
 
-        let mut handles = Vec::with_capacity(MAX_DIRECT_TCP_SOCKETS);
-        for _ in 0..MAX_DIRECT_TCP_SOCKETS {
-            handles.push(
-                try_add_direct_tcp_socket(&mut sockets)
-                    .expect("socket should be admitted below the global limit"),
-            );
-        }
-
-        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
+        let peer_a_first = try_add_direct_tcp_socket_for_peer(
+            &mut sockets, &mut owners, "peer-a",
+        ).expect("peer A first socket should be admitted");
+        let _peer_a_second = try_add_direct_tcp_socket_for_peer(
+            &mut sockets, &mut owners, "peer-a",
+        ).expect("peer A second socket should be admitted");
         assert!(
-            try_add_direct_tcp_socket(&mut sockets).is_none(),
-            "a fifth real TCP socket must be rejected before SocketSet::add"
+            try_add_direct_tcp_socket_for_peer(&mut sockets, &mut owners, "peer-a").is_none(),
+            "peer A must not exceed its per-peer socket limit"
         );
-        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
 
-        // Removing a socket frees its fixed storage slot. A later connection
-        // can reuse that slot without growing the backing array.
-        let removed = sockets.remove(handles.pop().expect("one admitted handle"));
-        drop(removed);
+        try_add_direct_tcp_socket_for_peer(&mut sockets, &mut owners, "peer-b")
+            .expect("peer B first socket should be admitted");
+        try_add_direct_tcp_socket_for_peer(&mut sockets, &mut owners, "peer-b")
+            .expect("peer B second socket should be admitted");
+
+        assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
+        assert_eq!(owners.len(), MAX_DIRECT_TCP_SOCKETS);
+        assert!(
+            try_add_direct_tcp_socket_for_peer(&mut sockets, &mut owners, "peer-c").is_none(),
+            "global socket limit must reject a fifth socket"
+        );
+        assert_eq!(MAX_DIRECT_TCP_BUFFER_BYTES, 8192);
+
+        remove_direct_tcp_socket(&mut sockets, &mut owners, peer_a_first);
         assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS - 1);
-
-        try_add_direct_tcp_socket(&mut sockets)
-            .expect("released fixed-storage slot should be reusable");
+        assert_eq!(owners.iter().filter(|(_, id)| id == "peer-a").count(), 1);
+        try_add_direct_tcp_socket_for_peer(&mut sockets, &mut owners, "peer-a")
+            .expect("peer A should reuse the released slot");
         assert_eq!(sockets.iter().count(), MAX_DIRECT_TCP_SOCKETS);
+        assert_eq!(owners.len(), MAX_DIRECT_TCP_SOCKETS);
     }
 
     #[tokio::test]
