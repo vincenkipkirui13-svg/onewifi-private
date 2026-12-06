@@ -232,7 +232,7 @@ class MainActivity : ComponentActivity() {
                     val result = GatewayLeaseApi().activate(ONEWIFI_SERVICE_URL, credential)
                     isHomeGateway = true
                     activeGatewayName = result.deviceName
-                    gatewayLeaseMessage = result.message + " Keep ONEWIFI open during this prototype test; background lease renewal is not yet handled by the foreground service."
+                    gatewayLeaseMessage = result.message + " When the experimental listener is running, its foreground service renews the lease and stops safely if this phone loses the role. Internet forwarding is not ready yet."
                 }
             } catch (error: Exception) {
                 gatewayLeaseMessage = error.message ?: "Could not activate this phone as Home Gateway."
@@ -535,7 +535,7 @@ private fun OnewifiScreen(
                             enabled = !gatewayLeaseBusy && isHomeGateway
                         ) { Text("Release Home Gateway role") }
                         Text(
-                            "Only one approved phone can hold the role at a time. Keep the app open during this prototype test; background lease renewal will be moved into the foreground service before unattended use. This role does not mean internet forwarding is ready.",
+                            "Only one approved phone can hold the role at a time. While the experimental listener is running, its foreground service renews the 90-second lease and stops if the role is replaced or renewal is lost. If the listener is not running, keep this app open for the normal heartbeat. This role does not mean internet forwarding is ready.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
