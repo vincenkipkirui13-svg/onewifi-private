@@ -40,7 +40,7 @@ export default async function handler(req, res) {
     // Publishing gateway status from the same CTE prevents a replaced phone
     // from marking itself online after a handover.
     const endpointMetadata = JSON.stringify({ transportReady: false });
-    const leaseRows = await sql`
+    await sql`
       WITH renewed AS (
         UPDATE home_gateway_leases
         SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
@@ -49,24 +49,28 @@ export default async function handler(req, res) {
           AND status = 'active'
           AND lease_expires_at > now()
         RETURNING owner_id, device_id
-      ),
-      published AS (
-        INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
-        SELECT owner_id, device_id, 'online', ${endpointMetadata}::jsonb, now(), now()
-        FROM renewed
-        ON CONFLICT (owner_id) DO UPDATE SET
-          device_id = EXCLUDED.device_id,
-          status = 'online',
-          endpoint_metadata = CASE
-            WHEN gateway_status.endpoint_metadata->>'transportReady' = 'true'
-              AND (gateway_status.endpoint_metadata->>'verificationExpiresAt')::timestamptz > now()
-            THEN gateway_status.endpoint_metadata
-            ELSE EXCLUDED.endpoint_metadata
-          END,
-          last_heartbeat_at = now(),
-          updated_at = now()
-        RETURNING owner_id
       )
+      INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
+      SELECT owner_id, device_id, 'online', ${endpointMetadata}::jsonb, now(), now()
+      FROM renewed
+      ON CONFLICT (owner_id) DO UPDATE SET
+        device_id = EXCLUDED.device_id,
+        status = 'online',
+        endpoint_metadata = CASE
+          WHEN gateway_status.endpoint_metadata->>'transportReady' = 'true'
+            AND (gateway_status.endpoint_metadata->>'verificationExpiresAt')::timestamptz > now()
+          THEN gateway_status.endpoint_metadata
+          ELSE EXCLUDED.endpoint_metadata
+        END,
+        last_heartbeat_at = now(),
+        updated_at = now()
+    `;
+
+    // Use a separate SQL statement so PostgreSQL takes a fresh READ COMMITTED
+    // snapshot after any concurrent gateway claim has committed. A SELECT in
+    // the renewal statement could still observe that statement's older
+    // snapshot and briefly report the replaced phone as the active gateway.
+    const leaseRows = await sql`
       SELECT EXISTS (
         SELECT 1
         FROM home_gateway_leases l
@@ -76,10 +80,6 @@ export default async function handler(req, res) {
           AND l.lease_expires_at > now()
       ) AS is_home_gateway
     `;
-
-    // This final lease read is authoritative for the response. It handles a
-    // handover that occurs between the device heartbeat update and lease
-    // renewal, so Android is not told to keep acting as a replaced gateway.
     const isHomeGateway = leaseRows[0]?.is_home_gateway === true;
 
     return json(res, 200, {
