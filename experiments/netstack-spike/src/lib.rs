@@ -1,4 +1,4 @@
-//! Isolated compile/API probe for the candidate netstack.
+//! Isolated compile/API and packet-path probe for the candidate netstack.
 //! This crate is not linked into the Android app or production gateway.
 
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
@@ -27,6 +27,23 @@ pub fn build_tcp_udp_stack() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use etherparse::PacketBuilder;
+    use futures::{SinkExt, StreamExt};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn udp_ipv4_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let builder = PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+            .udp(src_port, dst_port);
+        let mut packet = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut packet, payload).expect("build UDP packet");
+        packet
+    }
 
     #[test]
     fn candidate_builds_bounded_tcp_udp_stack() {
@@ -40,5 +57,68 @@ mod tests {
             .enable_tcp(false)
             .build();
         assert!(result.is_err(), "ICMP without TCP runner must be rejected");
+    }
+
+    #[tokio::test]
+    async fn udp_packet_is_extracted_and_response_is_emitted_as_ip_packet() {
+        let (stack, runner, udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+            .stack_buffer_size(8)
+            .udp_buffer_size(8)
+            .enable_udp(true)
+            .enable_tcp(false)
+            .build()
+            .expect("build UDP-only candidate");
+        assert!(runner.is_none(), "UDP-only mode should not need TCP runner");
+
+        let (mut stack_sink, mut stack_stream) = stack.split();
+        let (udp_read, mut udp_write) = udp.expect("UDP interface").split();
+
+        let peer = Ipv4Addr::new(10, 77, 0, 2);
+        let server = Ipv4Addr::new(1, 1, 1, 1);
+        let request = b"onewifi-udp-probe";
+        let packet = udp_ipv4_packet(peer, server, 41000, 53, request);
+
+        stack_sink.send(packet).await.expect("inject outbound IP packet");
+        let (datagram, _udp_read) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            udp_read.into_future(),
+        )
+        .await
+        .expect("UDP extraction timed out");
+        let (payload, local, remote) = datagram.expect("UDP datagram should be extracted");
+
+        assert_eq!(payload, request);
+        assert_eq!(local, SocketAddr::new(IpAddr::V4(peer), 41000));
+        assert_eq!(remote, SocketAddr::new(IpAddr::V4(server), 53));
+
+        let response = b"onewifi-udp-response";
+        udp_write
+            .send((
+                response.to_vec(),
+                SocketAddr::new(IpAddr::V4(server), 53),
+                SocketAddr::new(IpAddr::V4(peer), 41000),
+            ))
+            .await
+            .expect("inject UDP response into stack");
+
+        let emitted = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            stack_stream.next(),
+        )
+        .await
+        .expect("IP packet emission timed out")
+        .expect("stack stream closed")
+        .expect("valid emitted IP packet");
+
+        let parsed = etherparse::PacketHeaders::from_ip_slice(&emitted)
+            .expect("emitted response should be a valid IP packet");
+        let udp_header = parsed.transport.expect("UDP transport header");
+        let udp_header = match udp_header {
+            etherparse::TransportHeader::Udp(header) => header,
+            _ => panic!("expected UDP response"),
+        };
+        assert_eq!(udp_header.source_port, 53);
+        assert_eq!(udp_header.destination_port, 41000);
+        assert_eq!(parsed.payload, response);
     }
 }
