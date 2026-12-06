@@ -44,6 +44,20 @@ The existing GoBackend adapter is useful for a remote client tunnel, but it does
 
 No approach is selected yet. Do not add a TUN-to-Wi-Fi forwarding implementation until the approach is selected and the security/test plan is reviewed.
 
+## Android home-Wi-Fi selection prototype
+
+The Android app now has a small, fail-closed `HomeWifiNetworkSelector` that selects only a validated network advertising both Wi-Fi transport and internet capability. It prefers the active network only when that active network is itself the validated Wi-Fi network. It refuses to guess if no suitable Wi-Fi exists or multiple candidates make selection ambiguous.
+
+This is only network selection; it does **not** open sockets, protect sockets, or forward packets. The next Android integration must:
+
+1. Obtain the selected `Network` while the owner-visible Home Gateway service is active.
+2. Ensure every outbound socket is excluded from VPN capture with the owning `VpnService.protect(...)` API **before** connecting.
+3. Bind that socket to the selected Wi-Fi `Network` before connecting or sending.
+4. Check every protection/binding result and close the socket on any failure.
+5. Monitor network changes and stop forwarding if the selected Wi-Fi disappears or loses validated internet capability.
+
+Important ownership issue: the current Tokio UDP listener creates and binds its own socket in Rust. Kotlin cannot call `VpnService.protect(Socket)` on that Rust-owned socket directly. Before production egress, either create/protect/bind the socket in Android and pass an owned file descriptor into Rust with explicit lifetime/close rules, or implement and verify an equivalent native descriptor-protection bridge. Do not add a second uncoordinated VPN service or start forwarding based only on network selection.
+
 ## Required safety properties before forwarding
 
 - A peer can emit only from its assigned tunnel address; peers cannot spoof one another.
