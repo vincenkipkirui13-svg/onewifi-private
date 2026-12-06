@@ -10,8 +10,8 @@ import android.net.NetworkCapabilities
  * intended to use for outbound traffic.
  *
  * This deliberately does not fall back to cellular, an arbitrary default
- * network, or a VPN transport. Callers must still protect each egress socket
- * from VPN capture before connecting it, then bind it to the returned Network.
+ * network, or a VPN transport. Home Gateway mode must not run alongside the
+ * Remote Client VPN; its listener socket is bound directly to this Network.
  * No packet forwarding is implemented by this selector.
  */
 internal class HomeWifiNetworkSelector(context: Context) {
