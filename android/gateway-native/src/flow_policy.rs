@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_FLOW_TABLE_CAPACITY: usize = 4096;
+const MAX_PEER_ID_BYTES: usize = 128;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum Protocol {
@@ -60,8 +62,8 @@ pub struct FlowPolicy {
 
 impl FlowPolicy {
     pub fn new(max_flows: usize) -> Result<Self, &'static str> {
-        if max_flows == 0 {
-            return Err("Flow table capacity must be greater than zero.");
+        if max_flows == 0 || max_flows > MAX_FLOW_TABLE_CAPACITY {
+            return Err("Flow table capacity must be between 1 and 4096.");
         }
         Ok(Self {
             flows: HashMap::with_capacity(max_flows),
@@ -78,8 +80,8 @@ impl FlowPolicy {
         packet: &[u8],
         now: Instant,
     ) -> Result<(), &'static str> {
-        if peer_id.is_empty() {
-            return Err("Peer identity is required.");
+        if peer_id.is_empty() || peer_id.len() > MAX_PEER_ID_BYTES {
+            return Err("Peer identity must contain between 1 and 128 bytes.");
         }
         let tuple = parse_ipv4_transport(packet)?;
         if tuple.source != assigned_ip {
@@ -297,6 +299,39 @@ mod tests {
         let icmp = packet(1, A_IP, SERVER_IP, 45000, 53);
         assert!(policy.authorize_outbound(PEER_A, A_IP, &icmp, now).is_err());
         assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn flow_table_capacity_and_peer_identity_are_hard_bounded() {
+        assert!(FlowPolicy::new(0).is_err());
+        assert!(FlowPolicy::new(MAX_FLOW_TABLE_CAPACITY + 1).is_err());
+        assert!(FlowPolicy::new(MAX_FLOW_TABLE_CAPACITY).is_ok());
+
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let outbound = packet(17, A_IP, SERVER_IP, 47000, 53);
+        let oversized_peer_id = "x".repeat(MAX_PEER_ID_BYTES + 1);
+        assert!(policy.authorize_outbound(
+            &oversized_peer_id, A_IP, &outbound, now
+        ).is_err());
+        assert!(policy.authorize_outbound("", A_IP, &outbound, now).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn tcp_return_packets_are_bound_to_the_exact_initiating_peer_and_tuple() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        let outbound = packet(6, A_IP, SERVER_IP, 48000, 443);
+        let valid_reply = packet(6, SERVER_IP, A_IP, 443, 48000);
+        let wrong_peer_reply = packet(6, SERVER_IP, B_IP, 443, 48000);
+        let wrong_port_reply = packet(6, SERVER_IP, A_IP, 443, 48001);
+
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+        assert_eq!(policy.authorize_return(&valid_reply, now).unwrap(), PEER_A);
+        assert!(policy.authorize_return(&wrong_peer_reply, now).is_err());
+        assert!(policy.authorize_return(&wrong_port_reply, now).is_err());
+        assert_eq!(policy.len(), 1);
     }
 
     #[test]
