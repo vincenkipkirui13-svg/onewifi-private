@@ -6,6 +6,9 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::time::Instant;
+
+use crate::flow_policy::FlowPolicy;
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -48,6 +51,7 @@ pub struct MultiPeerSessionRegistry {
     peer_by_index: HashMap<u32, String>,
     ip_owners: HashMap<Ipv4Addr, String>,
     next_index: u32,
+    flow_policy: FlowPolicy,
 }
 
 impl MultiPeerSessionRegistry {
@@ -64,6 +68,7 @@ impl MultiPeerSessionRegistry {
             peer_by_index: HashMap::new(),
             ip_owners: HashMap::new(),
             next_index: 1,
+            flow_policy: FlowPolicy::new(4096).expect("fixed flow capacity is valid"),
         })
     }
 
@@ -126,6 +131,7 @@ impl MultiPeerSessionRegistry {
         };
         self.ip_owners.remove(&peer.assigned_ip);
         self.peer_by_index.remove(&peer.index);
+        self.flow_policy.revoke_peer(peer_public_key_base64);
         true
     }
 
@@ -215,6 +221,19 @@ impl MultiPeerSessionRegistry {
                     if !ipv4_source_matches(packet, peer.assigned_ip) {
                         return GatewayPacketResult::Dropped;
                     }
+                    // Track TCP/UDP ownership before exposing authenticated plaintext
+                    // to a future forwarding layer. Other protocols remain accepted
+                    // by the current non-forwarding prototype but create no flow state.
+                    if packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17)
+                        && self.flow_policy.authorize_outbound(
+                            &peer_key,
+                            peer.assigned_ip,
+                            packet,
+                            Instant::now(),
+                        ).is_err()
+                    {
+                        return GatewayPacketResult::Dropped;
+                    }
                     peer.endpoint = Some(source);
                     return GatewayPacketResult::DecapsulatedIpv4 {
                         packet: packet.to_vec(),
@@ -265,6 +284,11 @@ impl MultiPeerSessionRegistry {
 
     pub fn peer_count(&self) -> usize {
         self.peers.len()
+    }
+
+    /// Number of tracked TCP/UDP flows; exposed for regression tests and diagnostics.
+    pub fn flow_count(&self) -> usize {
+        self.flow_policy.len()
     }
 
     /// Resolve a WireGuard receiver-index hint to a registered peer.
