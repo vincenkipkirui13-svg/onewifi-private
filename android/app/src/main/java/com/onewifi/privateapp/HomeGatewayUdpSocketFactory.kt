@@ -8,6 +8,8 @@ import android.os.ParcelFileDescriptor
 import java.net.DatagramSocket
 import java.net.InetSocketAddress
 
+internal data class BoundHomeGatewaySocket(val fileDescriptor: Int, val network: Network)
+
 /**
  * Creates the home gateway's UDP socket on the selected physical Wi-Fi network
  * and transfers a duplicated descriptor to native code.
@@ -20,7 +22,7 @@ internal class HomeGatewayUdpSocketFactory(context: Context) {
         context.applicationContext.getSystemService(ConnectivityManager::class.java)
     private val networkSelector = HomeWifiNetworkSelector(context)
 
-    fun createDetachedFileDescriptor(port: Int): Int {
+    fun createBoundSocket(port: Int): BoundHomeGatewaySocket {
         require(port in 1024..65535) { "Gateway UDP port is invalid." }
 
         val network = networkSelector.requireValidatedHomeWifi()
@@ -38,7 +40,7 @@ internal class HomeGatewayUdpSocketFactory(context: Context) {
             // so ownership transfer is consistent across supported versions.
             ParcelFileDescriptor.fromDatagramSocket(socket).use { original ->
                 original.dup().use { duplicate ->
-                    return duplicate.detachFd()
+                    return BoundHomeGatewaySocket(duplicate.detachFd(), network)
                 }
             }
         } finally {
