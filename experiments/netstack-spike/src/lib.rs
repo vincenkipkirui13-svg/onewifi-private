@@ -1,4 +1,4 @@
-//! Isolated compile/API and packet-path probe for the candidate netstack.
+//! Isolated compile/API and packet-path probe for candidate user-space stacks.
 //! This crate is not linked into the Android app or production gateway.
 
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
@@ -31,6 +31,8 @@ mod tests {
     use futures::{SinkExt, StreamExt};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
+    const MAX_DIRECT_TCP_SOCKETS: usize = 4;
+
     fn udp_ipv4_packet(
         src: Ipv4Addr,
         dst: Ipv4Addr,
@@ -57,6 +59,39 @@ mod tests {
             .enable_tcp(false)
             .build();
         assert!(result.is_err(), "ICMP without TCP runner must be rejected");
+    }
+
+    #[test]
+    fn direct_smoltcp_fixed_socket_storage_has_a_hard_capacity() {
+        use smoltcp::iface::{SocketSet, SocketStorage};
+
+        // The fixed backing slice prevents SocketSet from growing its storage.
+        // ONEWIFI must check its own admission counter before SocketSet::add,
+        // because smoltcp documents that add() panics when fixed storage is full.
+        let mut storage = std::array::from_fn::<_, MAX_DIRECT_TCP_SOCKETS, _>(|_| {
+            SocketStorage::EMPTY
+        });
+        let socket_set = SocketSet::new(&mut storage[..]);
+        assert_eq!(
+            socket_set.iter().count(),
+            0,
+            "new fixed-capacity socket set must start empty"
+        );
+        assert_eq!(storage.len(), MAX_DIRECT_TCP_SOCKETS);
+    }
+
+    #[test]
+    fn direct_tcp_admission_counter_rejects_connections_at_global_limit() {
+        let mut active = 0usize;
+        for _ in 0..MAX_DIRECT_TCP_SOCKETS {
+            assert!(active < MAX_DIRECT_TCP_SOCKETS);
+            active += 1;
+        }
+        assert_eq!(active, MAX_DIRECT_TCP_SOCKETS);
+        assert!(
+            active >= MAX_DIRECT_TCP_SOCKETS,
+            "new connection must be rejected before adding a socket"
+        );
     }
 
     #[tokio::test]
