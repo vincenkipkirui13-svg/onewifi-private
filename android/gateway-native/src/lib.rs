@@ -33,12 +33,24 @@ struct GatewayConfig {
     udp_probe: Option<UdpProbeConfig>,
 }
 
+impl Drop for GatewayConfig {
+    fn drop(&mut self) {
+        self.private_key.zeroize();
+    }
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UdpProbeConfig {
     challenge_id: String,
     secret: String,
     verifier_address: SocketAddr,
+}
+
+impl Drop for UdpProbeConfig {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -169,14 +181,17 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     };
 
     let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
-        Ok(registry) => registry,
+        Ok(registry) => {
+            config.private_key.zeroize();
+            registry
+        },
         Err(_) => {
             if let Ok(mut state) = instance.lock() { state.shutdown = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway private key is invalid.");
         }
     };
-    for peer in config.peers {
+    for peer in config.peers.drain(..) {
         if registry.add_peer(&peer.public_key, &peer.assigned_address).is_err() {
             if let Ok(mut state) = instance.lock() { state.shutdown = None; }
             status.store(4, Ordering::Release);
@@ -216,7 +231,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
 
     let probe = config.udp_probe.take().and_then(|value| {
         let challenge_id = parse_uuid_bytes(&value.challenge_id)?;
-        let mut secret_text = value.secret;
+        let mut secret_text = std::mem::take(&mut value.secret);
         let mut secret_vec = URL_SAFE_NO_PAD.decode(&secret_text).ok()?;
         secret_text.zeroize();
         let mut secret = [0u8; 32];
