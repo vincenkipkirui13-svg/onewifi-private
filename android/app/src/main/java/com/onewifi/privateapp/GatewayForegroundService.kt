@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.ParcelFileDescriptor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -68,6 +69,8 @@ internal class GatewayForegroundService : Service() {
 
     private fun runGateway(config: String, startId: Int) {
         var handle = 0L
+        var pendingSocketFd = -1
+        var networkMonitor: HomeGatewayNetworkMonitor? = null
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
             handle = NativeGatewayBridge.create()
@@ -78,8 +81,21 @@ internal class GatewayForegroundService : Service() {
             val listenPort = Regex("""(?m)^\s*bind_ip_port\s*=\s*"0\.0\.0\.0:(\d+)"\s*$""")
                 .find(config)?.groupValues?.get(1)?.toIntOrNull()
                 ?: throw IllegalArgumentException("Gateway listener address is invalid.")
-            val socketFd = HomeGatewayUdpSocketFactory(this).createDetachedFileDescriptor(listenPort)
+            val boundSocket = HomeGatewayUdpSocketFactory(this).createBoundSocket(listenPort)
+            pendingSocketFd = boundSocket.fileDescriptor
+            networkMonitor = HomeGatewayNetworkMonitor(this, boundSocket.network) { reason ->
+                lastStatusMessage = reason
+                android.util.Log.w(TAG, reason)
+                try {
+                    NativeGatewayBridge.stop(handle)
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not stop gateway after home-network loss.", error)
+                }
+            }
+            networkMonitor.start()
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
+            val socketFd = pendingSocketFd
+            pendingSocketFd = -1
             val failure = NativeGatewayBridge.run(handle, socketFd)
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
@@ -90,6 +106,14 @@ internal class GatewayForegroundService : Service() {
             lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
+            networkMonitor?.close()
+            if (pendingSocketFd >= 0) {
+                try {
+                    ParcelFileDescriptor.adoptFd(pendingSocketFd).close()
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not close an untransferred home UDP descriptor.", error)
+                }
+            }
             nativeHandle = 0L
             activeNativeHandle = 0L
             if (handle != 0L) {
