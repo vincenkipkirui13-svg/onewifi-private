@@ -186,6 +186,20 @@ fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
     ));
     assert_eq!(registry.peer_endpoint(&peer_public), Some(endpoint));
 
+    // Keep a valid encrypted datagram from the old session for replay testing.
+    let mut inner = vec![0u8; 20];
+    inner[0] = 0x45;
+    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[8] = 64;
+    inner[9] = 1;
+    inner[12..16].copy_from_slice(&[10, 77, 0, 2]);
+    inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    let mut encrypted_buffer = [0u8; 256];
+    let stale_datagram = match remote.encapsulate(&inner, &mut encrypted_buffer) {
+        TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+        other => panic!("Expected encrypted stale packet, got {other:?}"),
+    };
+
     // Revocation removes the endpoint and receiver-index mapping for that peer.
     assert!(registry.remove_peer(&peer_public));
     assert_eq!(registry.peer_endpoint(&peer_public), None);
@@ -199,4 +213,12 @@ fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
     assert_eq!(registry.peer_for_receiver_index(3 << 8), Some(peer_public.as_str()));
     assert_eq!(registry.peer_endpoint(&peer_public), None);
     assert!(registry.peer_owns_address(&peer_public, "10.77.0.2"));
+
+    // A packet encrypted for the revoked session must not authenticate against
+    // the newly enrolled session, even though the public key and IP are reused.
+    assert_eq!(
+        registry.process_datagram(endpoint, &stale_datagram),
+        GatewayPacketResult::Dropped
+    );
+    assert_eq!(registry.peer_endpoint(&peer_public), None);
 }
