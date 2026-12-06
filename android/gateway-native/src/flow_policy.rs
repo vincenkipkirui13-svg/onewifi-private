@@ -1,0 +1,311 @@
+//! Bounded, dependency-free flow ownership policy for the future gateway router.
+//!
+//! This module does not open sockets, perform NAT, or forward packets. It records
+//! which authenticated peer initiated a TCP/UDP IPv4 flow and authorizes only
+//! matching reverse packets to return to that same peer.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::time::{Duration, Instant};
+
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+enum Protocol {
+    Tcp,
+    Udp,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct FlowTuple {
+    protocol: Protocol,
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    source_port: u16,
+    destination_port: u16,
+}
+
+impl FlowTuple {
+    fn reverse(self) -> Self {
+        Self {
+            protocol: self.protocol,
+            source: self.destination,
+            destination: self.source,
+            source_port: self.destination_port,
+            destination_port: self.source_port,
+        }
+    }
+
+    fn idle_timeout(self) -> Duration {
+        match self.protocol {
+            Protocol::Tcp => TCP_IDLE_TIMEOUT,
+            Protocol::Udp => UDP_IDLE_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FlowRecord {
+    peer_id: String,
+    last_seen: Instant,
+}
+
+/// A deliberately small, bounded ownership table. A full table rejects new
+/// flows rather than evicting a live peer's state and risking misdelivery.
+pub struct FlowPolicy {
+    flows: HashMap<FlowTuple, FlowRecord>,
+    max_flows: usize,
+}
+
+impl FlowPolicy {
+    pub fn new(max_flows: usize) -> Result<Self, &'static str> {
+        if max_flows == 0 {
+            return Err("Flow table capacity must be greater than zero.");
+        }
+        Ok(Self {
+            flows: HashMap::with_capacity(max_flows),
+            max_flows,
+        })
+    }
+
+    /// Authorize an outbound TCP/UDP packet from one peer and register its flow.
+    /// The assigned tunnel address is checked before any flow state is created.
+    pub fn authorize_outbound(
+        &mut self,
+        peer_id: &str,
+        assigned_ip: Ipv4Addr,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if peer_id.is_empty() {
+            return Err("Peer identity is required.");
+        }
+        let tuple = parse_ipv4_transport(packet)?;
+        if tuple.source != assigned_ip {
+            return Err("Packet source does not match the authenticated peer address.");
+        }
+        self.expire(now);
+
+        if let Some(record) = self.flows.get_mut(&tuple) {
+            if record.peer_id != peer_id {
+                return Err("Flow tuple is already owned by another peer.");
+            }
+            record.last_seen = now;
+            return Ok(());
+        }
+        if self.flows.len() >= self.max_flows {
+            return Err("Flow table capacity reached.");
+        }
+        self.flows.insert(tuple, FlowRecord {
+            peer_id: peer_id.to_owned(),
+            last_seen: now,
+        });
+        Ok(())
+    }
+
+    /// Return the owning peer only when an exact reverse TCP/UDP tuple exists.
+    /// Unknown, expired, malformed, or unrelated packets are rejected.
+    pub fn authorize_return(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+    ) -> Result<String, &'static str> {
+        let reverse_tuple = parse_ipv4_transport(packet)?;
+        self.expire(now);
+        let outbound_tuple = reverse_tuple.reverse();
+        let record = self.flows.get_mut(&outbound_tuple)
+            .ok_or("No authenticated peer owns this return flow.")?;
+        record.last_seen = now;
+        Ok(record.peer_id.clone())
+    }
+
+    pub fn expire(&mut self, now: Instant) -> usize {
+        let before = self.flows.len();
+        self.flows.retain(|tuple, record| {
+            now.saturating_duration_since(record.last_seen) < tuple.idle_timeout()
+        });
+        before - self.flows.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.flows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.flows.is_empty()
+    }
+}
+
+/// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
+/// Fragmentation is rejected until reassembly is explicitly implemented.
+fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
+    if packet.len() < 20 || packet[0] >> 4 != 4 {
+        return Err("Malformed IPv4 header.");
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    if header_len < 20 || header_len > packet.len() {
+        return Err("Invalid IPv4 header length.");
+    }
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if total_len != packet.len() || total_len < header_len {
+        return Err("IPv4 total length does not match packet size.");
+    }
+    let fragment_field = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment_field & 0x3fff != 0 {
+        return Err("Fragmented IPv4 packets are not supported.");
+    }
+
+    let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if source.is_unspecified() || source.is_multicast()
+        || destination.is_unspecified() || destination.is_multicast()
+        || destination == Ipv4Addr::BROADCAST
+    {
+        return Err("Unspecified, multicast, or broadcast addresses are not allowed.");
+    }
+
+    let transport = &packet[header_len..total_len];
+    let (protocol, source_port, destination_port) = match packet[9] {
+        6 => {
+            if transport.len() < 20 {
+                return Err("Truncated TCP header.");
+            }
+            let tcp_header_len = usize::from(transport[12] >> 4) * 4;
+            if tcp_header_len < 20 || tcp_header_len > transport.len() {
+                return Err("Invalid TCP header length.");
+            }
+            (Protocol::Tcp,
+             u16::from_be_bytes([transport[0], transport[1]]),
+             u16::from_be_bytes([transport[2], transport[3]]))
+        }
+        17 => {
+            if transport.len() < 8 {
+                return Err("Truncated UDP header.");
+            }
+            let udp_len = usize::from(u16::from_be_bytes([transport[4], transport[5]]));
+            if udp_len != transport.len() || udp_len < 8 {
+                return Err("Invalid UDP length.");
+            }
+            (Protocol::Udp,
+             u16::from_be_bytes([transport[0], transport[1]]),
+             u16::from_be_bytes([transport[2], transport[3]]))
+        }
+        _ => return Err("Only TCP and UDP flows are supported by this policy."),
+    };
+    if source_port == 0 || destination_port == 0 {
+        return Err("Transport ports must be nonzero.");
+    }
+
+    Ok(FlowTuple { protocol, source, destination, source_port, destination_port })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PEER_A: &str = "peer-a";
+    const PEER_B: &str = "peer-b";
+    const A_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+    const B_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 3);
+    const SERVER_IP: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+    fn packet(protocol: u8, source: Ipv4Addr, destination: Ipv4Addr,
+              source_port: u16, destination_port: u16) -> Vec<u8> {
+        let transport_len = if protocol == 6 { 20 } else { 8 };
+        let mut bytes = vec![0u8; 20 + transport_len];
+        bytes[0] = 0x45;
+        bytes[2..4].copy_from_slice(&(bytes.len() as u16).to_be_bytes());
+        bytes[8] = 64;
+        bytes[9] = protocol;
+        bytes[12..16].copy_from_slice(&source.octets());
+        bytes[16..20].copy_from_slice(&destination.octets());
+        bytes[20..22].copy_from_slice(&source_port.to_be_bytes());
+        bytes[22..24].copy_from_slice(&destination_port.to_be_bytes());
+        if protocol == 6 {
+            bytes[32] = 0x50;
+        } else {
+            bytes[24..26].copy_from_slice(&(8u16).to_be_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn return_packets_are_delivered_only_to_the_initiating_peer() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+        let outbound = packet(17, A_IP, SERVER_IP, 41000, 53);
+        let reply = packet(17, SERVER_IP, A_IP, 53, 41000);
+
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+        assert_eq!(policy.authorize_return(&reply, now).unwrap(), PEER_A);
+        assert!(policy.authorize_return(
+            &packet(17, SERVER_IP, B_IP, 53, 41000), now
+        ).is_err());
+        assert!(policy.authorize_return(
+            &packet(17, SERVER_IP, A_IP, 53, 41001), now
+        ).is_err());
+        assert_eq!(policy.len(), 1);
+    }
+
+    #[test]
+    fn peer_cannot_register_a_flow_using_another_peers_tunnel_address() {
+        let mut policy = FlowPolicy::new(8).unwrap();
+        let forged = packet(6, B_IP, SERVER_IP, 42000, 443);
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &forged, Instant::now()).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn flow_capacity_rejects_new_flows_without_evicting_existing_owner() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(1).unwrap();
+        let first = packet(17, A_IP, SERVER_IP, 43000, 53);
+        let second = packet(17, B_IP, SERVER_IP, 43001, 53);
+        policy.authorize_outbound(PEER_A, A_IP, &first, now).unwrap();
+        assert!(policy.authorize_outbound(PEER_B, B_IP, &second, now).is_err());
+        assert_eq!(policy.authorize_return(
+            &packet(17, SERVER_IP, A_IP, 53, 43000), now
+        ).unwrap(), PEER_A);
+    }
+
+    #[test]
+    fn expired_flows_cannot_authorize_late_replies() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let outbound = packet(17, A_IP, SERVER_IP, 44000, 53);
+        let reply = packet(17, SERVER_IP, A_IP, 53, 44000);
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+        let later = now + UDP_IDLE_TIMEOUT + Duration::from_secs(1);
+        assert!(policy.authorize_return(&reply, later).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn malformed_fragmented_and_unsupported_packets_are_rejected() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        let mut bad_length = packet(17, A_IP, SERVER_IP, 45000, 53);
+        bad_length[2..4].copy_from_slice(&19u16.to_be_bytes());
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_length, now).is_err());
+
+        let mut fragmented = packet(17, A_IP, SERVER_IP, 45000, 53);
+        fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &fragmented, now).is_err());
+
+        let icmp = packet(1, A_IP, SERVER_IP, 45000, 53);
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &icmp, now).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn tcp_and_udp_use_independent_flow_keys() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        let tcp = packet(6, A_IP, SERVER_IP, 46000, 443);
+        let udp = packet(17, A_IP, SERVER_IP, 46000, 443);
+        policy.authorize_outbound(PEER_A, A_IP, &tcp, now).unwrap();
+        policy.authorize_outbound(PEER_A, A_IP, &udp, now).unwrap();
+        assert_eq!(policy.len(), 2);
+    }
+}
