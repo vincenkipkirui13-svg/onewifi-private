@@ -67,4 +67,11 @@ The owner dashboard should show the current gateway, its last heartbeat, and con
 
 ## Current implementation status
 
-This document records the target architecture. It does not itself implement the lease API, change the database, enable automatic takeover, or activate internet forwarding. The existing app remains fail-closed until each implementation and test gate is completed.
+- Added migration 006 with a single-row-per-family gateway lease and database functions for atomic claim/handover and release.
+- Added authenticated Android device API at `/api/devices/gateway-lease` for current lease status, activation, and release.
+- Existing owner gateway-selection API now uses the same atomic handover function rather than independently flipping device flags.
+- Authenticated foreground heartbeats renew the 90-second lease only while the device still owns a valid lease.
+- Gateway replacement retires the previous gateway's peer assignments and marks its gateway presence offline.
+- The API always returns `vpnReady: false`; gateway role ownership is not proof of a running listener or internet forwarding.
+
+**Not yet complete:** migration 006 must be applied to the Neon database; Android Home Mode has not yet been connected to this API; UI handover controls, automated database concurrency tests, and physical-device handover tests remain outstanding. No internet forwarding is activated.
