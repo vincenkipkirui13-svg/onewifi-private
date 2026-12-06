@@ -222,3 +222,55 @@ fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
     );
     assert_eq!(registry.peer_endpoint(&peer_public), None);
 }
+
+
+fn udp_inner(source: [u8; 4], source_port: u16) -> Vec<u8> {
+    let mut packet = vec![0u8; 28];
+    packet[0] = 0x45;
+    packet[2..4].copy_from_slice(&28u16.to_be_bytes());
+    packet[8] = 64;
+    packet[9] = 17;
+    packet[12..16].copy_from_slice(&source);
+    packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    packet[20..22].copy_from_slice(&source_port.to_be_bytes());
+    packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+    packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+    packet
+}
+
+#[test]
+fn removing_peer_revokes_its_live_flow_state_without_affecting_other_peers() {
+    let (gateway_private, gateway_public) = keypair(131);
+    let (a_private, a_public) = keypair(132);
+    let (b_private, b_public) = keypair(133);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&a_public, "10.77.0.2").unwrap();
+    registry.add_peer(&b_public, "10.77.0.3").unwrap();
+
+    let a_endpoint = SocketAddr::from(([192, 0, 2, 61], 45001));
+    let b_endpoint = SocketAddr::from(([192, 0, 2, 62], 45002));
+    let mut peer_a = establish_peer(&mut registry, &a_private, &gateway_public, a_endpoint);
+    let mut peer_b = establish_peer(&mut registry, &b_private, &gateway_public, b_endpoint);
+
+    assert!(matches!(
+        send_raw_inner(&mut peer_a, &mut registry, a_endpoint, &udp_inner([10, 77, 0, 2], 51001)),
+        GatewayPacketResult::DecapsulatedIpv4 { .. }
+    ));
+    assert!(matches!(
+        send_raw_inner(&mut peer_b, &mut registry, b_endpoint, &udp_inner([10, 77, 0, 3], 51002)),
+        GatewayPacketResult::DecapsulatedIpv4 { .. }
+    ));
+    assert_eq!(registry.flow_count(), 2);
+
+    assert!(registry.remove_peer(&a_public));
+    assert_eq!(registry.flow_count(), 1);
+    assert!(registry.contains_peer(&b_public));
+    assert_eq!(
+        send_raw_inner(&mut peer_b, &mut registry, b_endpoint, &udp_inner([10, 77, 0, 3], 51002)),
+        GatewayPacketResult::DecapsulatedIpv4 {
+            packet: udp_inner([10, 77, 0, 3], 51002),
+            destination: "1.1.1.1".parse().unwrap(),
+        }
+    );
+    assert_eq!(registry.flow_count(), 1);
+}
