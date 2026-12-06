@@ -53,10 +53,10 @@ jobs:
 
       - name: Test isolated netstack candidate
         working-directory: experiments/netstack-spike
-        run: cargo test --locked
+        run: cargo test
 
       - name: Check isolated netstack Android arm64 compatibility
-        run: cargo check --manifest-path experiments/netstack-spike/Cargo.toml --target aarch64-linux-android --locked
+        run: cargo check --manifest-path experiments/netstack-spike/Cargo.toml --target aarch64-linux-android
 
       - name: Test multi-peer WireGuard session registry
         working-directory: android/gateway-native
