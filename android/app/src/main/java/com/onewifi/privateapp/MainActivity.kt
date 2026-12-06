@@ -66,6 +66,8 @@ class MainActivity : ComponentActivity() {
     private var gatewayPendingCount by mutableStateOf(0)
     private var gatewaySyncMessage by mutableStateOf("Gateway peer queue has not been checked yet.")
     private var gatewaySyncing by mutableStateOf(false)
+    private var gatewayEngineBusy by mutableStateOf(false)
+    private var gatewayEngineMessage by mutableStateOf("Experimental UDP listener has not been started.")
 
     private val vpnPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -100,6 +102,9 @@ class MainActivity : ComponentActivity() {
                     gatewaySyncMessage = gatewaySyncMessage,
                     gatewaySyncing = gatewaySyncing,
                     onSyncGatewayPeers = ::syncGatewayPeers,
+                    gatewayEngineBusy = gatewayEngineBusy,
+                    gatewayEngineMessage = gatewayEngineMessage,
+                    onStartGatewayEngine = ::startGatewayEngine,
                     isApprovedRemoteDevice = isApprovedRemoteDevice,
                     remoteProvisioningBusy = remoteProvisioningBusy,
                     remoteProvisioningMessage = remoteProvisioningMessage,
@@ -185,9 +190,9 @@ class MainActivity : ComponentActivity() {
             val queue = GatewayPeerSyncApi().fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
             gatewayPendingCount = queue.peers.size
             gatewaySyncMessage = if (queue.peers.isEmpty()) {
-                "No valid pending peer requests. The gateway tunnel installer is not active yet."
+                "No valid pending peer requests. The UDP listener needs at least one approved peer request."
             } else {
-                "${queue.peers.size} valid peer request(s) waiting. Requests are not installed; the current native engine supports only one peer per instance and the multi-device gateway adapter is not ready."
+                "${queue.peers.size} valid peer request(s) waiting for gateway installation. The experimental listener supports up to three peers per run."
             }
             if (queue.rejectedCount > 0) {
                 gatewaySyncMessage += " Rejected ${queue.rejectedCount} malformed peer record(s)."
@@ -212,6 +217,48 @@ class MainActivity : ComponentActivity() {
                 }
             } finally {
                 gatewaySyncing = false
+            }
+        }
+    }
+
+    private fun startGatewayEngine() {
+        if (gatewayEngineBusy || !isHomeGateway) return
+        gatewayEngineBusy = true
+        gatewayEngineMessage = "Checking approved peer requests and requesting a short-lived UDP challenge…"
+        lifecycleScope.launch {
+            try {
+                val credential = withContext(Dispatchers.IO) {
+                    DeviceKeyStore(this@MainActivity).getDeviceCredential()
+                }
+                if (credential.isNullOrBlank()) {
+                    gatewayEngineMessage = "This phone has no stored gateway credential. Re-enrol it."
+                    return@launch
+                }
+                val queue = GatewayPeerSyncApi().fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                gatewayPendingCount = queue.peers.size
+                if (queue.peers.isEmpty()) {
+                    gatewayEngineMessage = "There are no valid peer requests waiting for installation."
+                    return@launch
+                }
+                if (queue.peers.size > 3) {
+                    gatewayEngineMessage = "There are ${queue.peers.size} pending peers. This prototype safely accepts at most three at a time; no peers were started."
+                    return@launch
+                }
+                val challenge = UdpChallengeApi().requestChallenge(ONEWIFI_SERVICE_URL, credential)
+                val config = withContext(Dispatchers.IO) {
+                    val privateKey = DeviceKeyStore(this@MainActivity).getOrCreatePrivateKeyForGateway()
+                    GatewayConfigBuilder.build(
+                        gatewayPrivateKey = privateKey,
+                        peers = queue.peers,
+                        udpChallenge = challenge
+                    )
+                }
+                GatewayForegroundService.start(this@MainActivity, config)
+                gatewayEngineMessage = "The experimental UDP listener start was requested with ${queue.peers.size} peer(s). Waiting for the verifier callback is not yet displayed here. No internet traffic is being forwarded, and peers are not acknowledged as installed."
+            } catch (error: Exception) {
+                gatewayEngineMessage = error.message ?: "Could not prepare the experimental UDP listener."
+            } finally {
+                gatewayEngineBusy = false
             }
         }
     }
@@ -308,6 +355,9 @@ private fun OnewifiScreen(
     gatewaySyncMessage: String,
     gatewaySyncing: Boolean,
     onSyncGatewayPeers: () -> Unit,
+    gatewayEngineBusy: Boolean,
+    gatewayEngineMessage: String,
+    onStartGatewayEngine: () -> Unit,
     isApprovedRemoteDevice: Boolean,
     remoteProvisioningBusy: Boolean,
     remoteProvisioningMessage: String,
@@ -404,8 +454,16 @@ private fun OnewifiScreen(
                             ) {
                                 Text(if (gatewaySyncing) "Checking requests…" else "Sync peer requests")
                             }
+                            Button(
+                                onClick = onStartGatewayEngine,
+                                modifier = Modifier.fillMaxWidth(),
+                                enabled = !gatewayEngineBusy && gatewayPendingCount in 1..3
+                            ) {
+                                Text(if (gatewayEngineBusy) "Preparing UDP listener…" else "Prepare & start experimental UDP listener")
+                            }
+                            Text(gatewayEngineMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text(
-                                "This step only retrieves approved device public keys and assigned tunnel addresses. It does not install peers or route traffic.",
+                                "This requests a short-lived UDP challenge and starts the native listener with up to three queued peers. It does not acknowledge peer installation or forward internet traffic.",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
