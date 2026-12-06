@@ -61,6 +61,9 @@ class MainActivity : ComponentActivity() {
     private var heartbeatJob: Job? = null
     private var gatewayStatusJob: Job? = null
     private var isHomeGateway by mutableStateOf(false)
+    private var gatewayLeaseBusy by mutableStateOf(false)
+    private var gatewayLeaseMessage by mutableStateOf("Check the active family Home Gateway.")
+    private var activeGatewayName by mutableStateOf<String?>(null)
     private var isApprovedRemoteDevice by mutableStateOf(false)
     private var remoteProvisioningBusy by mutableStateOf(false)
     private var remoteProvisioningMessage by mutableStateOf("Remote peer has not been requested yet.")
@@ -99,6 +102,11 @@ class MainActivity : ComponentActivity() {
                     onRequestVpnPermission = ::requestVpnPermission,
                     onJoinNetwork = ::joinNetwork,
                     isHomeGateway = isHomeGateway,
+                    gatewayLeaseBusy = gatewayLeaseBusy,
+                    gatewayLeaseMessage = gatewayLeaseMessage,
+                    activeGatewayName = activeGatewayName,
+                    onActivateGateway = ::activateThisPhoneAsGateway,
+                    onReleaseGateway = ::releaseThisPhoneAsGateway,
                     gatewayPendingCount = gatewayPendingCount,
                     gatewaySyncMessage = gatewaySyncMessage,
                     gatewaySyncing = gatewaySyncing,
@@ -133,7 +141,9 @@ class MainActivity : ComponentActivity() {
                     }
                     if (!credential.isNullOrBlank()) {
                         val heartbeat = DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+                        val wasHomeGateway = isHomeGateway
                         isHomeGateway = heartbeat.approved && heartbeat.isHomeGateway
+                        if (wasHomeGateway && !isHomeGateway) GatewayForegroundService.stop(this@MainActivity)
                         isApprovedRemoteDevice = heartbeat.approved && !heartbeat.isHomeGateway
                         if (isHomeGateway) {
                             refreshGatewayPeerQueue(credential)
@@ -145,6 +155,7 @@ class MainActivity : ComponentActivity() {
                                 "Waiting for owner approval before gateway sync."
                             }
                         }
+                        refreshGatewayLeaseStatus(credential)
                     }
                 } catch (_: Exception) {
                     // A missed heartbeat is safe: the server will age this device offline.
@@ -192,6 +203,67 @@ class MainActivity : ComponentActivity() {
             permissionMessage = "VPN permission is already granted. Secure tunnel provisioning is not configured yet."
         } else {
             vpnPermissionLauncher.launch(consentIntent)
+        }
+    }
+
+    private suspend fun refreshGatewayLeaseStatus(credential: String) {
+        try {
+            val status = GatewayLeaseApi().getStatus(ONEWIFI_SERVICE_URL, credential)
+            activeGatewayName = status.deviceName
+            gatewayLeaseMessage = status.message
+            val wasGateway = isHomeGateway
+            isHomeGateway = status.thisDeviceActive
+            if (wasGateway && !isHomeGateway) GatewayForegroundService.stop(this)
+        } catch (error: Exception) {
+            gatewayLeaseMessage = error.message ?: "Could not check the active Home Gateway."
+        }
+    }
+
+    private fun activateThisPhoneAsGateway() {
+        if (gatewayLeaseBusy) return
+        gatewayLeaseBusy = true
+        gatewayLeaseMessage = "Requesting the temporary Home Gateway role…"
+        lifecycleScope.launch {
+            try {
+                val credential = withContext(Dispatchers.IO) { DeviceKeyStore(this@MainActivity).getDeviceCredential() }
+                if (credential.isNullOrBlank()) {
+                    gatewayLeaseMessage = "This phone has no enrolled device credential. Join the family network first."
+                } else {
+                    val result = GatewayLeaseApi().activate(ONEWIFI_SERVICE_URL, credential)
+                    isHomeGateway = true
+                    activeGatewayName = result.deviceName
+                    gatewayLeaseMessage = result.message + " Keep ONEWIFI open during this prototype test; background lease renewal is not yet handled by the foreground service."
+                }
+            } catch (error: Exception) {
+                gatewayLeaseMessage = error.message ?: "Could not activate this phone as Home Gateway."
+            } finally {
+                gatewayLeaseBusy = false
+            }
+        }
+    }
+
+    private fun releaseThisPhoneAsGateway() {
+        if (gatewayLeaseBusy) return
+        gatewayLeaseBusy = true
+        gatewayLeaseMessage = "Releasing this phone's Home Gateway role…"
+        lifecycleScope.launch {
+            try {
+                val credential = withContext(Dispatchers.IO) { DeviceKeyStore(this@MainActivity).getDeviceCredential() }
+                if (credential.isNullOrBlank()) {
+                    gatewayLeaseMessage = "This phone has no enrolled device credential."
+                } else {
+                    val result = GatewayLeaseApi().release(ONEWIFI_SERVICE_URL, credential)
+                    GatewayForegroundService.stop(this@MainActivity)
+                    isHomeGateway = false
+                    gatewayPendingCount = 0
+                    activeGatewayName = null
+                    gatewayLeaseMessage = result.message
+                }
+            } catch (error: Exception) {
+                gatewayLeaseMessage = error.message ?: "Could not release the Home Gateway role."
+            } finally {
+                gatewayLeaseBusy = false
+            }
         }
     }
 
@@ -361,6 +433,11 @@ private fun OnewifiScreen(
     onRequestVpnPermission: () -> Unit,
     onJoinNetwork: (String, String, String) -> Unit,
     isHomeGateway: Boolean,
+    gatewayLeaseBusy: Boolean,
+    gatewayLeaseMessage: String,
+    activeGatewayName: String?,
+    onActivateGateway: () -> Unit,
+    onReleaseGateway: () -> Unit,
     gatewayPendingCount: Int,
     gatewaySyncMessage: String,
     gatewaySyncing: Boolean,
@@ -442,6 +519,28 @@ private fun OnewifiScreen(
 
             if (mode == AppMode.HOME) {
                 Text("Home gateway setup", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Card(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Temporary family Home Gateway", fontWeight = FontWeight.SemiBold)
+                        Text(activeGatewayName?.let { "Current gateway: $it" } ?: "No active gateway is currently reported.")
+                        Text(gatewayLeaseMessage, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Button(
+                            onClick = onActivateGateway,
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !gatewayLeaseBusy && !isHomeGateway
+                        ) { Text(if (gatewayLeaseBusy) "Updating gateway…" else "Activate this phone as Home Gateway") }
+                        OutlinedButton(
+                            onClick = onReleaseGateway,
+                            modifier = Modifier.fillMaxWidth(),
+                            enabled = !gatewayLeaseBusy && isHomeGateway
+                        ) { Text("Release Home Gateway role") }
+                        Text(
+                            "Only one approved phone can hold the role at a time. Keep the app open during this prototype test; background lease renewal will be moved into the foreground service before unattended use. This role does not mean internet forwarding is ready.",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 StepCard("1. Stay on home WiFi", "Keep this Android phone connected to your home router and power.")
                 StepCard("2. Allow VPN permission", "Android requires your approval before an app can create a VPN connection.")
                 StepCard("3. Keep the gateway safe", "The home-side tunnel server and traffic forwarding are still being built.")
