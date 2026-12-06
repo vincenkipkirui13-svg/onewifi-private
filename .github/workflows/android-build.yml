@@ -51,6 +51,13 @@ jobs:
       - name: Install cargo-ndk
         run: cargo install cargo-ndk --locked
 
+      - name: Test isolated netstack candidate
+        working-directory: experiments/netstack-spike
+        run: cargo test --locked
+
+      - name: Check isolated netstack Android arm64 compatibility
+        run: cargo check --manifest-path experiments/netstack-spike/Cargo.toml --target aarch64-linux-android --locked
+
       - name: Test multi-peer WireGuard session registry
         working-directory: android/gateway-native
         run: cargo test --lib
