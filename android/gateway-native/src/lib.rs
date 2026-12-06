@@ -110,7 +110,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
     };
     let parse_result = toml::from_str::<GatewayConfig>(&raw);
     raw.zeroize();
-    let mut parsed = match parse_result {
+    let parsed = match parse_result {
         Ok(config) => config,
         Err(_) => return java_string(&mut env, "Gateway configuration is invalid."),
     };
@@ -262,6 +262,9 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         })
     });
     let expected_port = config.bind_ip_port.port();
+    // Keep an independent status handle outside the async task: the task owns
+    // its clone, while this handle records the final result after block_on.
+    let status_after_run = Arc::clone(&status);
     let result = runtime.block_on(async move {
         let socket = match tokio::net::UdpSocket::from_std(std_socket) {
             Ok(socket) => socket,
@@ -286,12 +289,12 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if let Ok(mut state) = instance.lock() { state.shutdown = None; }
     match result {
         Ok(()) => {
-            status.store(3, Ordering::Release);
+            status_after_run.store(3, Ordering::Release);
             info!("Shared WireGuard UDP listener stopped.");
             null_mut()
         }
         Err(error_value) => {
-            status.store(4, Ordering::Release);
+            status_after_run.store(4, Ordering::Release);
             error!("Shared WireGuard UDP listener failed: {error_value}");
             java_string(&mut env, "Gateway UDP listener failed. Check protected diagnostics.")
         }
