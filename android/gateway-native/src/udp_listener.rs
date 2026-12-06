@@ -52,6 +52,7 @@ pub async fn run_udp_listener(
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                status.store(3, Ordering::Release);
                 return Ok(());
             }
             received = socket.recv_from(&mut receive_buffer) => {
