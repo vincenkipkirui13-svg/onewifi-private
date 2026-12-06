@@ -83,6 +83,7 @@ internal class GatewayForegroundService : Service() {
             }
         } catch (error: Exception) {
             // Do not include configuration or key material in diagnostics.
+            lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
             nativeHandle = 0L

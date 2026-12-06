@@ -130,12 +130,13 @@ mod tests {
         drop(reservation);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener_status = Arc::new(AtomicU8::new(0));
         let listener = tokio::spawn(run_udp_listener(address, {
             let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
             registry.add_peer(&remote_public, "10.77.0.2").unwrap();
             registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
             registry
-        }, shutdown_rx, None, Arc::new(AtomicU8::new(1))));
+        }, shutdown_rx, None, Arc::clone(&listener_status))));
 
         let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
         let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
@@ -159,6 +160,7 @@ mod tests {
         let (length, source) = timeout(Duration::from_secs(3), client.recv_from(&mut response))
             .await.expect("listener did not return the handshake response").unwrap();
         assert_eq!(source, address);
+        assert_eq!(listener_status.load(Ordering::Acquire), 2, "listener must report readiness only after socket bind");
         let mut remote_output = [0u8; 512];
         let _ = remote.decapsulate(Some(source.ip()), &response[..length], &mut remote_output);
 
@@ -206,6 +208,7 @@ mod tests {
 
         shutdown_tx.send(()).unwrap();
         assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+        assert_eq!(listener_status.load(Ordering::Acquire), 3, "listener must report stopped after clean shutdown");
     }
 
     #[tokio::test]
