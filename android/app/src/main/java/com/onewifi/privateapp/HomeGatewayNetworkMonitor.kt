@@ -101,6 +101,7 @@ internal class HomeGatewayNetworkMonitor(
     }
 
     override fun close() {
+        stopped.set(true)
         try {
             connectivityManager.unregisterNetworkCallback(wifiCallback)
         } catch (_: IllegalArgumentException) {
