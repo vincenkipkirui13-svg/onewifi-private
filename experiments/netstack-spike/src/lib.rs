@@ -33,6 +33,29 @@ mod tests {
 
     const MAX_DIRECT_TCP_SOCKETS: usize = 4;
 
+    #[derive(Debug)]
+    struct TcpAdmission {
+        active: usize,
+    }
+
+    impl TcpAdmission {
+        fn new() -> Self {
+            Self { active: 0 }
+        }
+
+        fn try_acquire(&mut self) -> bool {
+            if self.active >= MAX_DIRECT_TCP_SOCKETS {
+                return false;
+            }
+            self.active += 1;
+            true
+        }
+
+        fn release(&mut self) {
+            self.active = self.active.saturating_sub(1);
+        }
+    }
+
     fn udp_ipv4_packet(
         src: Ipv4Addr,
         dst: Ipv4Addr,
@@ -66,32 +89,30 @@ mod tests {
         use smoltcp::iface::{SocketSet, SocketStorage};
 
         // The fixed backing slice prevents SocketSet from growing its storage.
-        // ONEWIFI must check its own admission counter before SocketSet::add,
-        // because smoltcp documents that add() panics when fixed storage is full.
-        let mut storage = std::array::from_fn::<_, MAX_DIRECT_TCP_SOCKETS, _>(|_| {
-            SocketStorage::EMPTY
-        });
+        // Admission must be checked before SocketSet::add because add() panics
+        // when fixed storage is full.
+        let mut storage: [SocketStorage<'static>; MAX_DIRECT_TCP_SOCKETS] =
+            std::array::from_fn(|_| SocketStorage::EMPTY);
         let socket_set = SocketSet::new(&mut storage[..]);
         assert_eq!(
             socket_set.iter().count(),
             0,
             "new fixed-capacity socket set must start empty"
         );
-        assert_eq!(storage.len(), MAX_DIRECT_TCP_SOCKETS);
     }
 
     #[test]
-    fn direct_tcp_admission_counter_rejects_connections_at_global_limit() {
-        let mut active = 0usize;
+    fn direct_tcp_admission_rejects_at_global_limit_and_reuses_released_slot() {
+        let mut admission = TcpAdmission::new();
+
         for _ in 0..MAX_DIRECT_TCP_SOCKETS {
-            assert!(active < MAX_DIRECT_TCP_SOCKETS);
-            active += 1;
+            assert!(admission.try_acquire());
         }
-        assert_eq!(active, MAX_DIRECT_TCP_SOCKETS);
-        assert!(
-            active >= MAX_DIRECT_TCP_SOCKETS,
-            "new connection must be rejected before adding a socket"
-        );
+        assert!(!admission.try_acquire(), "global TCP limit must be enforced");
+
+        admission.release();
+        assert!(admission.try_acquire(), "released capacity should be reusable");
+        assert!(!admission.try_acquire(), "capacity must remain globally bounded");
     }
 
     #[tokio::test]
