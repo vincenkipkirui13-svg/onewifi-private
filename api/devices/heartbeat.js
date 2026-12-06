@@ -46,24 +46,24 @@ export default async function handler(req, res) {
 
     const current = updated[0];
     if (current.is_home_gateway) {
-      // Extend only a still-valid lease owned by this authenticated device.
-      // An expired lease cannot be revived by a delayed heartbeat.
-      await sql`
-        UPDATE home_gateway_leases
-        SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
-        WHERE owner_id = ${device.owner_id}
-          AND device_id = ${device.id}::uuid
-          AND status = 'active'
-          AND lease_expires_at > now()
-      `;
-      // A device heartbeat is not proof that an inbound UDP endpoint is
-      // reachable. Never trust a client-supplied transportReady assertion.
-      // Only the private UDP-verifier callback can promote endpoint metadata;
-      // the heartbeat itself must never assert reachability.
+      // Renew the lease and publish heartbeat status in one SQL statement.
+      // This closes a handover race: if another phone claims the gateway first,
+      // the UPDATE returns no row and the former phone cannot overwrite the new
+      // gateway's online status.
       const endpointMetadata = JSON.stringify({ transportReady: false });
       await sql`
+        WITH renewed AS (
+          UPDATE home_gateway_leases
+          SET lease_expires_at = now() + interval '90 seconds', updated_at = now()
+          WHERE owner_id = ${device.owner_id}
+            AND device_id = ${device.id}::uuid
+            AND status = 'active'
+            AND lease_expires_at > now()
+          RETURNING owner_id, device_id
+        )
         INSERT INTO gateway_status (owner_id, device_id, status, endpoint_metadata, last_heartbeat_at, updated_at)
-        VALUES (${device.owner_id}, ${device.id}::uuid, 'online', ${endpointMetadata}::jsonb, now(), now())
+        SELECT owner_id, device_id, 'online', ${endpointMetadata}::jsonb, now(), now()
+        FROM renewed
         ON CONFLICT (owner_id) DO UPDATE SET
           device_id = EXCLUDED.device_id,
           status = 'online',
@@ -76,6 +76,8 @@ export default async function handler(req, res) {
           last_heartbeat_at = now(),
           updated_at = now()
       `;
+      // The heartbeat is not proof that an inbound UDP endpoint is reachable.
+      // It never asserts transportReady; only the private verifier may do so.
     }
 
     return json(res, 200, {
