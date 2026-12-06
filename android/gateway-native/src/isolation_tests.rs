@@ -46,6 +46,20 @@ fn establish_peer(
     remote
 }
 
+fn send_raw_inner(
+    remote: &mut Tunn,
+    registry: &mut MultiPeerSessionRegistry,
+    source: SocketAddr,
+    inner: &[u8],
+) -> GatewayPacketResult {
+    let mut encrypted_buffer = [0u8; 65_535];
+    let encrypted = match remote.encapsulate(inner, &mut encrypted_buffer) {
+        TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+        other => panic!("Expected encrypted peer packet, got {other:?}"),
+    };
+    registry.process_datagram(source, &encrypted)
+}
+
 fn send_inner(
     remote: &mut Tunn,
     registry: &mut MultiPeerSessionRegistry,
@@ -59,12 +73,7 @@ fn send_inner(
     inner[9] = 1;
     inner[12..16].copy_from_slice(&claimed_source);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
-    let mut encrypted_buffer = [0u8; 256];
-    let encrypted = match remote.encapsulate(&inner, &mut encrypted_buffer) {
-        TunnResult::WriteToNetwork(packet) => packet.to_vec(),
-        other => panic!("Expected encrypted peer packet, got {other:?}"),
-    };
-    registry.process_datagram(source, &encrypted)
+    send_raw_inner(remote, registry, source, &inner)
 }
 
 #[test]
@@ -103,4 +112,30 @@ fn one_peer_cannot_claim_another_peers_tunnel_address_or_endpoint() {
     ));
     assert_eq!(registry.peer_endpoint(&a_public), Some(a_endpoint));
     assert_eq!(registry.peer_endpoint(&b_public), Some(b_endpoint));
+}
+
+#[test]
+fn malformed_decrypted_ipv4_packet_is_dropped_without_pinning_endpoint() {
+    let (gateway_private, gateway_public) = keypair(101);
+    let (remote_private, remote_public) = keypair(102);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+    let source = SocketAddr::from(([192, 0, 2, 31], 42001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, source);
+
+    let mut malformed = vec![0u8; 20];
+    malformed[0] = 0x45;
+    // The packet is 20 bytes long but falsely declares a 19-byte IPv4 total length.
+    malformed[2..4].copy_from_slice(&19u16.to_be_bytes());
+    malformed[8] = 64;
+    malformed[9] = 1;
+    malformed[12..16].copy_from_slice(&[10, 77, 0, 2]);
+    malformed[16..20].copy_from_slice(&[1, 1, 1, 1]);
+
+    assert_eq!(
+        send_raw_inner(&mut remote, &mut registry, source, &malformed),
+        GatewayPacketResult::Dropped
+    );
+    assert_eq!(registry.peer_endpoint(&remote_public), None);
 }
