@@ -1,0 +1,8 @@
+{
+  "rewrites": [
+    {
+      "source": "/api/invitations/verify",
+      "destination": "/api/invitations?operation=verify"
+    }
+  ]
+}
