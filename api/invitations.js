@@ -27,7 +27,7 @@ function safeEqual(a, b) {
 }
 
 async function createInvitation(req, res) {
-  const supplied = (req.headers.authorization || '').replace(/^Bearer\\s+/i, '');
+  const supplied = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   if (!process.env.ONEWIFI_OWNER_SECRET || !safeEqual(supplied, process.env.ONEWIFI_OWNER_SECRET)) return json(res, 401, { error: 'Owner authentication failed.' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
   try {
