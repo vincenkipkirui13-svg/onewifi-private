@@ -48,7 +48,7 @@ import kotlinx.coroutines.withContext
 
 private enum class AppMode { HOME, REMOTE }
 
-private const val ONEWIFI_SERVICE_URL = "https://onewifi-private-git-feat-android-gateway-foundation-v-5b81.vercel.app"
+private const val ONEWIFI_SERVICE_URL = "https://product-import-website.vercel.app"
 
 class MainActivity : ComponentActivity() {
     private var permissionGranted by mutableStateOf(false)
