@@ -1,0 +1,12 @@
+[package]
+name = "onewifi-netstack-spike"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+netstack-smoltcp = "=0.2.5"
+smoltcp = "=0.14.0"
+etherparse = "0.16"
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt", "time"] }

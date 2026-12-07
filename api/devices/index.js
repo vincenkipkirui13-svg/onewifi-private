@@ -15,7 +15,8 @@ export default async function handler(req, res) {
   try {
     const sql = neon(process.env.DATABASE_URL);
     const devices = await sql`
-      SELECT id, device_name, device_type, status, is_home_gateway, created_at, last_seen_at
+      SELECT id, device_name, device_type, status, is_home_gateway, created_at, last_seen_at,
+             CASE WHEN status = 'active' AND last_seen_at > now() - interval '90 seconds' THEN 'online' ELSE 'offline' END AS connection_status
       FROM registered_devices
       WHERE owner_id = 'primary-owner'
       ORDER BY created_at DESC

@@ -1,0 +1,90 @@
+package com.onewifi.privateapp
+
+/**
+ * Narrow JNI boundary for the experimental userspace gateway.
+ *
+ * The native engine is an experimental multi-peer shared UDP listener prototype.
+ * It does not forward inner packets to the internet yet. run() blocks until
+ * the engine exits or stop() is requested. Call run() on a dedicated worker
+ * thread, then call destroy() only after run() has returned. Never log the
+ * TOML passed to configure(), because it contains the gateway private key.
+ */
+internal object NativeGatewayBridge {
+    @Volatile
+    private var loadFailure: String? = null
+
+    val isAvailable: Boolean
+        get() = loadLibrary()
+
+    @Synchronized
+    private fun loadLibrary(): Boolean {
+        if (loadFailure != null) return false
+        return try {
+            System.loadLibrary("onewifi_gateway")
+            true
+        } catch (error: UnsatisfiedLinkError) {
+            loadFailure = "Native gateway library is not installed in this build."
+            false
+        } catch (error: SecurityException) {
+            loadFailure = "Android blocked loading the native gateway library."
+            false
+        }
+    }
+
+    fun unavailableReason(): String =
+        loadFailure ?: "Native gateway library is not available."
+
+    private fun requireLibrary() {
+        check(loadLibrary()) { unavailableReason() }
+    }
+
+    fun create(): Long {
+        requireLibrary()
+        return nativeCreate()
+    }
+
+    fun configure(handle: Long, tomlConfig: String) {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        val error = nativeSetConfig(handle, tomlConfig)
+        check(error == null) { error ?: "Native gateway configuration failed." }
+    }
+
+    fun run(handle: Long, socketFileDescriptor: Int): String? {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        require(socketFileDescriptor >= 0) { "Gateway UDP socket descriptor is invalid." }
+        return try {
+            nativeRun(handle, socketFileDescriptor)
+        } catch (error: UnsatisfiedLinkError) {
+            // If JNI symbol resolution failed, native code never adopted the descriptor.
+            android.os.ParcelFileDescriptor.adoptFd(socketFileDescriptor).close()
+            throw error
+        }
+    }
+
+    fun status(handle: Long): String {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        return nativeStatus(handle)
+    }
+
+    fun stop(handle: Long) {
+        if (handle == 0L || !loadLibrary()) return
+        val error = nativeStop(handle)
+        check(error == null) { error ?: "Could not stop the native gateway." }
+    }
+
+    /** Call only after run(handle) has returned. */
+    fun destroy(handle: Long) {
+        if (handle == 0L || !loadLibrary()) return
+        nativeDestroy(handle)
+    }
+
+    private external fun nativeCreate(): Long
+    private external fun nativeSetConfig(handle: Long, tomlConfig: String): String?
+    private external fun nativeRun(handle: Long, socketFileDescriptor: Int): String?
+    private external fun nativeStatus(handle: Long): String
+    private external fun nativeStop(handle: Long): String?
+    private external fun nativeDestroy(handle: Long)
+}

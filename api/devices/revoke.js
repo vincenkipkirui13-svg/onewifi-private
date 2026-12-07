@@ -1,30 +1,43 @@
 import { neon } from '@neondatabase/serverless';
 import { timingSafeEqual } from 'node:crypto';
 
-const json = (res, status, body) => { res.statusCode = status; res.setHeader('Content-Type', 'application/json'); res.setHeader('Cache-Control', 'no-store'); res.end(JSON.stringify(body)); };
+const json = (res, status, body) => {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(body));
+};
+
 function authorized(req) {
   const supplied = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '');
   const expected = String(process.env.ONEWIFI_OWNER_SECRET || '');
-  const a = Buffer.from(supplied); const b = Buffer.from(expected);
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
   return !!expected && a.length === b.length && timingSafeEqual(a, b);
 }
+
 export default async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!authorized(req)) return json(res, 401, { error: 'Owner authentication failed.' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
+
   try {
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     const id = String(body.deviceId || '');
     if (!/^[0-9a-f-]{36}$/i.test(id)) return json(res, 400, { error: 'A valid device ID is required.' });
+
     const sql = neon(process.env.DATABASE_URL);
-    const rows = await sql`
-      UPDATE registered_devices
-      SET status = 'revoked', is_home_gateway = false
-      WHERE id = ${id}::uuid AND owner_id = 'primary-owner' AND status <> 'revoked'
-      RETURNING id, device_name, status
-    `;
+    const rows = await sql`SELECT * FROM onewifi_revoke_device('primary-owner', ${id}::uuid)`;
     if (!rows.length) return json(res, 404, { error: 'Device was not found or is already revoked.' });
-    return json(res, 200, { revoked: true, device: rows[0] });
+
+    return json(res, 200, {
+      revoked: true,
+      device: {
+        id: rows[0].revoked_device_id,
+        device_name: rows[0].revoked_device_name,
+        status: 'revoked'
+      }
+    });
   } catch (error) {
     console.error('ONEWIFI device revoke failed', error?.message || error);
     return json(res, 500, { error: 'Could not revoke this device.' });

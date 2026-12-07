@@ -1,0 +1,303 @@
+package com.onewifi.privateapp
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Explicitly started, process-local owner gateway runner.
+ *
+ * The foreground service verifies and renews its own short Home Gateway lease.
+ * It fails closed: a role loss stops the native listener immediately, and a
+ * prolonged coordination-service outage stops it before the server lease expires.
+ * No inner traffic is forwarded yet.
+ */
+internal class GatewayForegroundService : Service() {
+    private val worker = Executors.newSingleThreadExecutor()
+    private val stopping = AtomicBoolean(false)
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var leaseJob: Job? = null
+
+    @Volatile
+    private var nativeHandle: Long = 0L
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                requestStop()
+                stopSelf(startId)
+            }
+            ACTION_START -> {
+                val config = takePendingConfig()
+                if (config == null) {
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
+                startAsForeground()
+                worker.execute { runGateway(config, startId) }
+            }
+            else -> stopSelf(startId)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startAsForeground() {
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun runGateway(config: String, startId: Int) {
+        var handle = 0L
+        var pendingSocketFd = -1
+        var networkMonitor: HomeGatewayNetworkMonitor? = null
+        try {
+            check(!stopping.get()) { "Gateway start was cancelled." }
+
+            // Do not open the home UDP listener unless this phone currently owns
+            // an approved, unexpired server-side gateway lease.
+            val credential = DeviceKeyStore(this).getDeviceCredential()
+                ?: throw IllegalStateException("This phone has no enrolled device credential.")
+            val initialHeartbeat = runBlocking {
+                DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+            }
+            check(initialHeartbeat.approved && initialHeartbeat.isHomeGateway) {
+                "This phone no longer holds the active Home Gateway role."
+            }
+
+            handle = NativeGatewayBridge.create()
+            nativeHandle = handle
+            activeNativeHandle = handle
+            lastStatusMessage = "Starting experimental UDP listener…"
+            NativeGatewayBridge.configure(handle, config)
+            val listenPort = Regex("""(?m)^\s*bind_ip_port\s*=\s*"0\.0\.0\.0:(\d+)"\s*$""")
+                .find(config)?.groupValues?.get(1)?.toIntOrNull()
+                ?: throw IllegalArgumentException("Gateway listener address is invalid.")
+
+            val boundSocket = HomeGatewayUdpSocketFactory(this).createBoundSocket(listenPort)
+            pendingSocketFd = boundSocket.fileDescriptor
+            networkMonitor = HomeGatewayNetworkMonitor(this, boundSocket.network) { reason ->
+                lastStatusMessage = reason
+                android.util.Log.w(TAG, reason)
+                try {
+                    NativeGatewayBridge.stop(handle)
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not stop gateway after home-network loss.", error)
+                }
+            }
+            networkMonitor.start()
+            startLeaseMonitor(credential)
+
+            // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
+            val socketFd = pendingSocketFd
+            pendingSocketFd = -1
+            val failure = NativeGatewayBridge.run(handle, socketFd)
+            lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
+            if (!failure.isNullOrBlank()) {
+                android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")
+            }
+        } catch (error: Exception) {
+            lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
+            android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
+        } finally {
+            leaseJob?.cancel()
+            leaseJob = null
+            networkMonitor?.close()
+            if (pendingSocketFd >= 0) {
+                try {
+                    ParcelFileDescriptor.adoptFd(pendingSocketFd).close()
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not close an untransferred home UDP descriptor.", error)
+                }
+            }
+            nativeHandle = 0L
+            activeNativeHandle = 0L
+            if (handle != 0L) {
+                try {
+                    NativeGatewayBridge.destroy(handle)
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not release native gateway resources.", error)
+                }
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+        }
+    }
+
+    private fun startLeaseMonitor(credential: String) {
+        leaseJob?.cancel()
+        leaseJob = serviceScope.launch {
+            var lastSuccessfulHeartbeat = SystemClock.elapsedRealtime()
+            while (isActive && !stopping.get()) {
+                delay(HEARTBEAT_INTERVAL_MS)
+                try {
+                    val heartbeat = DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
+                    if (!heartbeat.approved || !heartbeat.isHomeGateway) {
+                        lastStatusMessage = "Home Gateway role was replaced or revoked. Listener stopped."
+                        requestStop()
+                        break
+                    }
+                    lastSuccessfulHeartbeat = SystemClock.elapsedRealtime()
+                } catch (error: Exception) {
+                    val elapsed = SystemClock.elapsedRealtime() - lastSuccessfulHeartbeat
+                    android.util.Log.w(TAG, "Gateway lease heartbeat failed; fail-closed timer is active.", error)
+                    if (elapsed >= MAX_HEARTBEAT_GAP_MS) {
+                        lastStatusMessage = "Gateway lease could not be renewed. Listener stopped safely."
+                        requestStop()
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private fun requestStop() {
+        stopping.set(true)
+        leaseJob?.cancel()
+        val handle = nativeHandle
+        if (handle != 0L) {
+            try {
+                NativeGatewayBridge.stop(handle)
+            } catch (error: Exception) {
+                android.util.Log.e(TAG, "Could not request gateway shutdown.", error)
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        requestStop()
+        serviceScope.cancel()
+        worker.shutdown()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "ONEWIFI home gateway",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Shows when the experimental ONEWIFI gateway engine is running."
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+    }
+
+    private fun buildNotification(): Notification {
+        val openApp = Intent(this, MainActivity::class.java)
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openApp,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle("ONEWIFI gateway")
+            .setContentText("Gateway role monitored. Traffic forwarding is not verified.")
+            .setContentIntent(pendingIntent)
+            .setOngoing(true)
+            .build()
+    }
+
+    companion object {
+        @Volatile private var activeNativeHandle: Long = 0L
+        @Volatile private var lastStatusMessage: String = "Experimental UDP listener has not been started."
+
+        fun statusMessage(): String {
+            val handle = activeNativeHandle
+            if (handle == 0L) return lastStatusMessage
+            return try {
+                NativeGatewayBridge.status(handle).also { lastStatusMessage = it }
+            } catch (_: Exception) {
+                "Status unavailable — gateway engine may have stopped."
+            }
+        }
+
+        private const val TAG = "ONEWIFI-Gateway"
+        private const val CHANNEL_ID = "onewifi_gateway"
+        private const val NOTIFICATION_ID = 7301
+        private const val ACTION_START = "com.onewifi.privateapp.GATEWAY_START"
+        private const val ACTION_STOP = "com.onewifi.privateapp.GATEWAY_STOP"
+        private const val ONEWIFI_SERVICE_URL = "https://onewifi-private-git-feat-android-gateway-foundation-v-5b81.vercel.app"
+        private const val HEARTBEAT_INTERVAL_MS = 30_000L
+        // The server lease is 90 seconds. Stop locally after 60 seconds without
+        // a successful renewal so a stale bridge cannot outlive its lease.
+        private const val MAX_HEARTBEAT_GAP_MS = 60_000L
+
+        @Volatile private var pendingConfig: String? = null
+
+        private fun takePendingConfig(): String? = synchronized(this) {
+            val config = pendingConfig
+            pendingConfig = null
+            config
+        }
+
+        /** Must be called from a visible Activity after owner approval and peer config validation. */
+        fun start(context: Context, privateConfigToml: String) {
+            require(privateConfigToml.isNotBlank()) { "Gateway configuration is required." }
+            synchronized(this) {
+                check(pendingConfig == null) { "A gateway start request is already pending." }
+                pendingConfig = privateConfigToml
+            }
+            val intent = Intent(context, GatewayForegroundService::class.java).setAction(ACTION_START)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (error: Exception) {
+                synchronized(this) { pendingConfig = null }
+                throw error
+            }
+        }
+
+        fun stop(context: Context) {
+            context.startService(
+                Intent(context, GatewayForegroundService::class.java).setAction(ACTION_STOP)
+            )
+        }
+    }
+}

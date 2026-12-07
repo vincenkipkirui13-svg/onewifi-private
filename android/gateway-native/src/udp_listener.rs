@@ -1,0 +1,312 @@
+//! Shared UDP socket for the ONEWIFI home gateway.
+//!
+//! This listener only handles WireGuard UDP datagrams. Authenticated inner IP
+//! packets are deliberately discarded until the separate forwarding/NAT stage
+//! is implemented and tested.
+
+use std::io;
+use std::net::SocketAddr;
+use std::time::Duration;
+use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
+
+use tokio::net::UdpSocket;
+use tokio::sync::oneshot;
+use tokio::time::{interval, MissedTickBehavior};
+
+use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
+use crate::udp_probe::{has_probe_magic, parse_frame, registration_frame, response_frame, ProbeFrame};
+use zeroize::Zeroize;
+
+const MAX_DATAGRAM_SIZE: usize = 65_535;
+
+pub struct UdpProbeConfig {
+    pub challenge_id: [u8; 16],
+    pub secret: [u8; 32],
+    pub verifier_endpoint: SocketAddr,
+}
+
+impl Drop for UdpProbeConfig {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+/// Bind a socket for host-side tests, then run the shared listener implementation.
+pub async fn run_udp_listener(
+    bind_address: SocketAddr,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+) -> io::Result<()> {
+    let socket = UdpSocket::bind(bind_address).await?;
+    run_udp_listener_on_socket(socket, registry, shutdown, probe, status).await
+}
+
+/// Run the shared listener on a socket already bound by the Android network layer.
+pub async fn run_udp_listener_on_socket(
+    socket: UdpSocket,
+    mut registry: MultiPeerSessionRegistry,
+    mut shutdown: oneshot::Receiver<()>,
+    mut probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+) -> io::Result<()> {
+    status.store(2, Ordering::Release);
+    if let Some(config) = probe.as_ref() {
+        let registration = registration_frame(config.challenge_id);
+        socket.send_to(&registration, config.verifier_endpoint).await?;
+    }
+    let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
+    let mut timer = interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => {
+                status.store(3, Ordering::Release);
+                return Ok(());
+            }
+            received = socket.recv_from(&mut receive_buffer) => {
+                let (length, source) = received?;
+                let datagram = &receive_buffer[..length];
+
+                // ONEWIFI verifier frames share this exact socket with WireGuard.
+                // Any datagram bearing our magic is intercepted, even if malformed,
+                // and can never be passed into BoringTun.
+                if has_probe_magic(datagram) {
+                    if let (Some(config), Some(ProbeFrame::Challenge { challenge_id, nonce })) =
+                        (probe.as_ref(), parse_frame(datagram))
+                    {
+                        if source == config.verifier_endpoint && challenge_id == config.challenge_id {
+                            let response = response_frame(challenge_id, nonce, &config.secret);
+                            socket.send_to(&response, source).await?;
+                            // The verifier consumes the challenge once. Do not retain
+                            // the secret after sending the single authenticated reply.
+                            probe = None;
+                        }
+                    }
+                    continue;
+                }
+
+                match registry.process_datagram(source, datagram) {
+                    GatewayPacketResult::SendToNetwork { endpoint, packets, .. } => {
+                        for packet in packets {
+                            socket.send_to(&packet, endpoint).await?;
+                        }
+                    }
+                    // These are authenticated inner packets. They are intentionally
+                    // not forwarded until the home-Wi-Fi egress stage is complete.
+                    GatewayPacketResult::DecapsulatedIpv4 { .. }
+                    | GatewayPacketResult::DecapsulatedIpv6 { .. }
+                    | GatewayPacketResult::Accepted
+                    | GatewayPacketResult::Dropped => {}
+                }
+            }
+            _ = timer.tick() => {
+                for (endpoint, packet) in registry.poll_timers() {
+                    socket.send_to(&packet, endpoint).await?;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use std::net::{IpAddr, Ipv4Addr};
+    use tokio::time::timeout;
+
+    fn keypair(seed: u8) -> (String, String) {
+        let private = StaticSecret::from([seed; 32]);
+        let public = PublicKey::from(&private);
+        (STANDARD.encode(private.to_bytes()), STANDARD.encode(public.as_bytes()))
+    }
+
+    #[tokio::test]
+    async fn shared_listener_completes_wireguard_handshake_and_stops_cleanly() {
+        let (gateway_private, gateway_public) = keypair(81);
+        let (remote_private, remote_public) = keypair(82);
+        let (remote2_private, remote2_public) = keypair(83);
+        let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+        registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
+
+        // Reserve a local port, then hand it to the listener for this test.
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener_status = Arc::new(AtomicU8::new(0));
+        let listener = tokio::spawn(run_udp_listener(address, {
+            let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+            registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+            registry.add_peer(&remote2_public, "10.77.0.3").unwrap();
+            registry
+        }, shutdown_rx, None, Arc::clone(&listener_status)));
+
+        let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
+        let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
+        let mut remote = Tunn::new(
+            StaticSecret::from(remote_private_bytes),
+            PublicKey::from(gateway_public_bytes),
+            None,
+            None,
+            9,
+            None,
+        ).unwrap();
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut initiation_buffer = [0u8; 256];
+        let initiation = match remote.format_handshake_initiation(&mut initiation_buffer, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected handshake initiation, got {other:?}"),
+        };
+        client.send_to(&initiation, address).await.unwrap();
+
+        let mut response = [0u8; 512];
+        let (length, source) = timeout(Duration::from_secs(3), client.recv_from(&mut response))
+            .await.expect("listener did not return the handshake response").unwrap();
+        assert_eq!(source, address);
+        assert_eq!(listener_status.load(Ordering::Acquire), 2, "listener must report readiness only after socket bind");
+        let mut remote_output = [0u8; 512];
+        let _ = remote.decapsulate(Some(source.ip()), &response[..length], &mut remote_output);
+
+        // A second peer completes its own handshake through the same UDP socket.
+        let remote2_private_bytes: [u8; 32] = STANDARD.decode(remote2_private).unwrap().try_into().unwrap();
+        let mut remote2 = Tunn::new(
+            StaticSecret::from(remote2_private_bytes),
+            PublicKey::from(gateway_public_bytes),
+            None,
+            None,
+            10,
+            None,
+        ).unwrap();
+        let client2 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut initiation2_buffer = [0u8; 256];
+        let initiation2 = match remote2.format_handshake_initiation(&mut initiation2_buffer, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected second handshake initiation, got {other:?}"),
+        };
+        client2.send_to(&initiation2, address).await.unwrap();
+        let mut response2 = [0u8; 512];
+        let (length2, source2) = timeout(Duration::from_secs(3), client2.recv_from(&mut response2))
+            .await.expect("shared listener did not return second handshake response").unwrap();
+        assert_eq!(source2, address);
+        let mut remote2_output = [0u8; 512];
+        let _ = remote2.decapsulate(Some(source2.ip()), &response2[..length2], &mut remote2_output);
+
+        // Send an authenticated inner IPv4 packet. The listener accepts it but
+        // intentionally does not forward it or emit a response in this stage.
+        let mut inner = vec![0u8; 20];
+        inner[0] = 0x45;
+        inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+        inner[8] = 64;
+        inner[9] = 1;
+        inner[12..16].copy_from_slice(&[10, 77, 0, 2]);
+        inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        let mut encrypted_buffer = [0u8; 256];
+        let encrypted = match remote.encapsulate(&inner, &mut encrypted_buffer) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected encrypted peer packet, got {other:?}"),
+        };
+        client.send_to(&encrypted, address).await.unwrap();
+        let mut ignored = [0u8; 64];
+        assert!(timeout(Duration::from_millis(150), client.recv_from(&mut ignored)).await.is_err());
+
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+        assert_eq!(listener_status.load(Ordering::Acquire), 3, "listener must report stopped after clean shutdown");
+    }
+
+    #[tokio::test]
+    async fn verifier_probe_uses_the_same_listener_socket_and_answers_once() {
+        use crate::udp_probe::{registration_frame, response_frame};
+        use tokio::net::UdpSocket;
+
+        let verifier = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let verifier_address = verifier.local_addr().unwrap();
+        let listener_reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener_address = listener_reservation.local_addr().unwrap();
+        drop(listener_reservation);
+
+        let challenge_id = [0x41; 16];
+        let secret = [0x52; 32];
+        let nonce = [0x63; 32];
+        let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
+        let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener = tokio::spawn(run_udp_listener(
+            listener_address,
+            registry,
+            shutdown_rx,
+            Some(UdpProbeConfig {
+                challenge_id,
+                secret,
+                verifier_endpoint: verifier_address,
+            }),
+            Arc::new(AtomicU8::new(1)),
+        ));
+
+        let mut packet = [0u8; 256];
+        let (register_len, listener_source) = timeout(
+            Duration::from_secs(3),
+            verifier.recv_from(&mut packet),
+        ).await.unwrap().unwrap();
+        assert_eq!(&packet[..register_len], &registration_frame(challenge_id));
+
+        let mut challenge = Vec::from(registration_frame(challenge_id));
+        challenge[5] = 2;
+        challenge.extend_from_slice(&nonce);
+        verifier.send_to(&challenge, listener_source).await.unwrap();
+
+        let (response_len, response_source) = timeout(
+            Duration::from_secs(3),
+            verifier.recv_from(&mut packet),
+        ).await.unwrap().unwrap();
+        assert_eq!(response_source, listener_source, "probe response must use the same UDP socket");
+        assert_eq!(
+            &packet[..response_len],
+            &response_frame(challenge_id, nonce, &secret),
+        );
+
+        // A duplicate challenge is ignored after the one-time secret is dropped.
+        verifier.send_to(&challenge, listener_source).await.unwrap();
+        assert!(timeout(Duration::from_millis(150), verifier.recv_from(&mut packet)).await.is_err());
+
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn malformed_probe_magic_is_consumed_not_forwarded_to_wireguard() {
+        let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
+        let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener = tokio::spawn(run_udp_listener(address, registry, shutdown_rx, None, Arc::new(AtomicU8::new(1))));
+        client.send_to(b"OWF1malformed", address).await.unwrap();
+        let mut output = [0u8; 64];
+        assert!(timeout(Duration::from_millis(150), client.recv_from(&mut output)).await.is_err());
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn listener_rejects_port_conflicts() {
+        let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
+        let registry = MultiPeerSessionRegistry::new(gateway_private).unwrap();
+        let occupied = UdpSocket::bind((IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await.unwrap();
+        let address = occupied.local_addr().unwrap();
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let result = run_udp_listener(address, registry, shutdown_rx, None, Arc::new(AtomicU8::new(1))).await;
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    }
+}
