@@ -260,7 +260,7 @@ internal class GatewayForegroundService : Service() {
         private const val NOTIFICATION_ID = 7301
         private const val ACTION_START = "com.onewifi.privateapp.GATEWAY_START"
         private const val ACTION_STOP = "com.onewifi.privateapp.GATEWAY_STOP"
-        private const val ONEWIFI_SERVICE_URL = "https://onewifi-private-git-feat-android-gateway-foundation-v-5b81.vercel.app"
+        private const val ONEWIFI_SERVICE_URL = "https://product-import-website.vercel.app"
         private const val HEARTBEAT_INTERVAL_MS = 30_000L
         // The server lease is 90 seconds. Stop locally after 60 seconds without
         // a successful renewal so a stale bridge cannot outlive its lease.
