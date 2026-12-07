@@ -16,7 +16,23 @@ export default function App() {
   const [devicesLoading, setDevicesLoading] = useState(false);
   const [deviceAction, setDeviceAction] = useState('');
 
-  const inviteUrl = useMemo(() => invite ? 'https://onewifi-private-v-5b81.vercel.app/#/join?code=' + encodeURIComponent(invite.code) : '', [invite]);
+  const inviteUrl = useMemo(() => invite ? 'https://product-import-website.vercel.app/#/join?code=' + encodeURIComponent(invite.code) : '', [invite]);
+
+  useEffect(() => {
+    try {
+      const savedOwnerKey = window.sessionStorage.getItem('onewifi_owner_key');
+      if (savedOwnerKey) setOwnerKey(savedOwnerKey);
+    } catch {}
+  }, []);
+
+  function lockOwnerSession() {
+    try { window.sessionStorage.removeItem('onewifi_owner_key'); } catch {}
+    setOwnerKey('');
+    setDevices([]);
+    setInvite(null);
+    setPassword('');
+    setMessage('Owner session locked. Enter your owner access key again to manage the network.');
+  }
 
   useEffect(() => {
     if (!inviteUrl) { setQr(''); return; }
@@ -48,7 +64,11 @@ export default function App() {
         body: JSON.stringify({ password })
       });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Could not create invitation.');
+      if (!response.ok) {
+        if (response.status === 401) { try { window.sessionStorage.removeItem('onewifi_owner_key'); } catch {} setOwnerKey(''); }
+        throw new Error(data.error || 'Could not create invitation.');
+      }
+      try { window.sessionStorage.setItem('onewifi_owner_key', ownerKey); } catch {}
       setInvite({ code: data.code, expiresAt: data.expiresAt });
     } catch (error) {
       setMessage(error.message || 'Invitation creation failed.');
@@ -103,7 +123,11 @@ export default function App() {
     try {
       const response = await fetch('/api/devices', { headers: { 'Authorization': 'Bearer ' + ownerKey } });
       const data = await response.json();
-      if (!response.ok) throw new Error(data.error || 'Could not load registered devices.');
+      if (!response.ok) {
+        if (response.status === 401) { try { window.sessionStorage.removeItem('onewifi_owner_key'); } catch {} setOwnerKey(''); }
+        throw new Error(data.error || 'Could not load registered devices.');
+      }
+      try { window.sessionStorage.setItem('onewifi_owner_key', ownerKey); } catch {}
       setDevices(data.devices || []);
     } catch (error) {
       setMessage(error.message || 'Could not load registered devices.');
@@ -198,14 +222,14 @@ export default function App() {
           <article className="setup-card"><div className="card-top"><div className="step-icon"><Users/></div><span>03</span></div><h3>Invite your family</h3><p>Create a private invitation for a family member joining from another location.</p><div className="card-foot">Invitation preview available</div></article>
         </section>
         <section className="invite-section"><div className="invite-intro"><div className="invite-icon"><Link2/></div><div><h2>Invite a family member</h2><p>Share an invitation link or QR code. Send the password separately.</p></div></div>
-          {!invite ? <form className="invite-form" onSubmit={createInvite}><label htmlFor="owner-key">Owner access key</label><div className="input-wrap"><LockKeyhole size={17}/><input id="owner-key" type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter your private owner access key" required/></div><label htmlFor="invite-password">Invitation password (minimum 8 characters)</label><div className="input-row"><div className="input-wrap"><LockKeyhole size={17}/><input id="invite-password" type="password" minLength="8" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Create a strong invitation password" required/></div><button className="primary-button" type="submit"><Plus size={17}/> Create invitation</button></div><small className="field-hint">The owner key is sent only to the server API. Invitation passwords are stored as scrypt hashes.</small></form> :
+          {!invite ? <form className="invite-form" onSubmit={createInvite}>{!ownerKey ? <><label htmlFor="owner-key">Owner sign-in (once per browser session)</label><div className="input-wrap"><LockKeyhole size={17}/><input id="owner-key" type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter your private owner access key" required/></div></> : <div className="device-footnote"><ShieldCheck size={14}/> Owner session active for this browser tab. <button type="button" className="text-button" onClick={lockOwnerSession}>Lock session</button></div>}<label htmlFor="invite-password">Invitation password (minimum 8 characters)</label><div className="input-row"><div className="input-wrap"><LockKeyhole size={17}/><input id="invite-password" type="password" minLength="8" value={password} onChange={e=>setPassword(e.target.value)} placeholder="Create a strong invitation password" required/></div><button className="primary-button" type="submit"><Plus size={17}/> Create invitation</button></div><small className="field-hint">The owner key is sent only to the server API. Invitation passwords are stored as scrypt hashes.</small></form> :
           <div className="invite-result"><div className="invite-details"><div className="success-line"><Check size={16}/> Secure invitation created</div><label>INVITATION CODE</label><div className="code-display">{invite.code}</div><label>SHAREABLE LINK</label><div className="share-link"><span>{inviteUrl}</span><button type="button" className="secondary-button" onClick={copyLink}><Copy size={15}/>{copied?'Copied':'Copy link'}</button></div><div className="password-reminder"><LockKeyhole size={15}/> Share the password separately. Invitation expires after 48 hours.</div><button type="button" className="text-button" onClick={()=>{setInvite(null);setPassword('');}}>Close invitation preview</button></div><div className="qr-panel">{qr?<img src={qr} alt="Invitation QR code"/>:<div className="qr-placeholder"><QrCode size={32}/></div>}<strong>Scan to open invite</strong><small>QR contains the invitation link only.</small></div></div>}
         </section>
         <section className="devices-section">
           <div className="devices-heading"><div><h2>Family devices</h2><p>Manage registered devices and choose which phone is intended to be your home gateway.</p></div><span className="device-count">{devices.length} DEVICE{devices.length===1?'':'S'}</span></div>
-          <form className="device-access-form" onSubmit={loadDevices}><div className="input-wrap"><LockKeyhole size={17}/><input type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter owner access key to manage devices" required/></div><button className="secondary-button" type="submit" disabled={devicesLoading}><RefreshCw size={14}/>{devicesLoading?'Loading…':'Load devices'}</button></form>
+          <form className="device-access-form" onSubmit={loadDevices}>{!ownerKey && <div className="input-wrap"><LockKeyhole size={17}/><input type="password" value={ownerKey} onChange={e=>setOwnerKey(e.target.value)} placeholder="Enter owner access key to manage devices" required/></div>}<button className="secondary-button" type="submit" disabled={devicesLoading}><RefreshCw size={14}/>{devicesLoading?'Loading…':'Load devices'}</button>{ownerKey && <button type="button" className="text-button" onClick={lockOwnerSession}>Lock owner session</button>}</form>
           {devices.length>0 ? <div className="device-list">{devices.map(device=><article className="device-row" key={device.id}><div className="device-avatar"><Smartphone size={19}/></div><div className="device-main"><strong>{device.device_name}</strong><small>{device.device_type} · Added {new Date(device.created_at).toLocaleDateString()}</small><div className="device-tags"><span className={'device-status '+String(device.status).toLowerCase()}>{device.status}</span>{device.is_home_gateway&&<span className="gateway-tag"><Crown size={11}/> Home gateway selected</span>}
-                {device.connection_status&&<span className={'device-status '+(device.connection_status==='online'?'active':'')}>{device.connection_status}</span>}</div></div><div className="device-actions">{device.status!=='revoked'&&<>{device.status==='pending'&&<button className="device-action-button" onClick={()=>approveDevice(device.id)} disabled={!!deviceAction}><Check size={13}/> Approve</button>}{device.status==='active'&&!device.is_home_gateway&&<button className="device-action-button" onClick={()=>selectGateway(device.id)} disabled={!!deviceAction}><Crown size={13}/> Select gateway</button>}<button className="device-action-button danger" onClick={()=>revokeDevice(device.id)} disabled={!!deviceAction}><Trash2 size={13}/> Revoke</button></>}</div></article>)}</div> : <div className="devices-empty"><Smartphone size={24}/><strong>No devices loaded</strong><span>Enter your owner key and load the registered device list.</span></div>}
+                {device.connection_status&&<span className={'device-status '+(device.connection_status==='online'?'active':'')}>{device.connection_status}</span>}</div></div><div className="device-actions">{device.status!=='revoked'&&<>{device.status==='pending'&&<button className="device-action-button" onClick={()=>approveDevice(device.id)} disabled={!!deviceAction}><Check size={13}/> Approve</button>}{device.status==='active'&&!device.is_home_gateway&&<button className="device-action-button" onClick={()=>selectGateway(device.id)} disabled={!!deviceAction}><Crown size={13}/> Select gateway</button>}<button className="device-action-button danger" onClick={()=>revokeDevice(device.id)} disabled={!!deviceAction}><Trash2 size={13}/> Revoke</button></>}</div></article>)}</div> : <div className="devices-empty"><Smartphone size={24}/><strong>No devices loaded</strong><span>Sign in once with your owner key to load and manage registered devices.</span></div>}
           {message&&<div className="inline-notice"><Info size={16}/>{message}</div>}
           <div className="device-footnote"><Info size={14}/> Selecting a home gateway only records your choice. The Android gateway service and VPN tunnel still need to be installed and tested.</div>
         </section>
