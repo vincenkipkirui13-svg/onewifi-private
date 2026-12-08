@@ -61,8 +61,17 @@ internal class GatewayForegroundService : Service() {
                 if (!serviceActive.compareAndSet(false, true)) {
                     return START_NOT_STICKY
                 }
-                startAsForeground()
-                worker.execute { runGateway(config, startId) }
+                stopping.set(false)
+                try {
+                    startAsForeground()
+                    worker.execute { runGateway(config, startId) }
+                } catch (error: Exception) {
+                    serviceActive.set(false)
+                    lastStatusMessage = "Failed — Android could not start the gateway foreground service."
+                    android.util.Log.e(TAG, "Could not promote gateway service to foreground.", error)
+                    stopSelf(startId)
+                    return START_NOT_STICKY
+                }
             }
             else -> stopSelf(startId)
         }
