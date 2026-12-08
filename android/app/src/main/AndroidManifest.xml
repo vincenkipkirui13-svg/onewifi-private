@@ -28,6 +28,10 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data
                     android:scheme="https"
+                    android:host="product-import-website.vercel.app"
+                    android:pathPrefix="/" />
+                <data
+                    android:scheme="https"
                     android:host="onewifi-private-v-5b81.vercel.app"
                     android:pathPrefix="/" />
             </intent-filter>
