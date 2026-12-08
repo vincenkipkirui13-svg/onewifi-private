@@ -43,7 +43,7 @@ pub enum GatewayPacketResult {
 }
 
 /// Owns one gateway identity and multiple independent WireGuard peer sessions.
-/// Packet I/O is handled by the shared UDP listener. Endpoint tracking is
+/// Packet I/O is handled by the shared UDP socket. Endpoint tracking is
 /// updated only after BoringTun accepts a handshake or authenticated data packet.
 pub struct MultiPeerSessionRegistry {
     gateway_private_key: StaticSecret,
@@ -183,12 +183,6 @@ impl MultiPeerSessionRegistry {
             let result = peer._tunnel.decapsulate(Some(source.ip()), datagram, &mut output);
             match result {
                 TunnResult::Done => {
-                    // A receiver-index-bearing packet has been routed to this
-                    // peer and accepted by BoringTun (for example, a keepalive).
-                    // Handshake-init packets have no receiver index and cannot
-                    // update endpoint ownership through this branch.
-                    // A receiver index only identifies a candidate session. It does
-                    // not prove that this source owns the peer identity.
                     if receiver_index.is_some() {
                         return GatewayPacketResult::Accepted;
                     }
@@ -196,10 +190,6 @@ impl MultiPeerSessionRegistry {
                 },
                 TunnResult::Err(_) => continue,
                 TunnResult::WriteToNetwork(packet) => {
-                    // A handshake-init response can be emitted before the
-                    // remote peer proves possession of its private key. Send
-                    // it to this datagram's source, but do not pin that source
-                    // as the peer endpoint until an authenticated packet arrives.
                     let mut packets = vec![packet.to_vec()];
                     loop {
                         match peer._tunnel.decapsulate(None, &[], &mut output) {
@@ -217,13 +207,14 @@ impl MultiPeerSessionRegistry {
                         packets,
                     };
                 }
-                TunnResult::WriteToTunnelV4(packet, destination) => {
+                TunnResult::WriteToTunnelV4(packet, _tunnel_address) => {
                     if !ipv4_source_matches(packet, peer.assigned_ip) {
                         return GatewayPacketResult::Dropped;
                     }
-                    // Track TCP/UDP ownership before exposing authenticated plaintext
-                    // to a future forwarding layer. Other protocols remain accepted
-                    // by the current non-forwarding prototype but create no flow state.
+                    // BoringTun's auxiliary IPv4 address is the tunnel-side
+                    // source/peer address, not the packet's remote destination.
+                    // Read the actual destination from the validated IPv4 header.
+                    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
                     if packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17)
                         && self.flow_policy.authorize_outbound(
                             &peer_key,
@@ -240,13 +231,33 @@ impl MultiPeerSessionRegistry {
                         destination,
                     };
                 }
-                TunnResult::WriteToTunnelV6(_, _) => {
-                    // This prototype provisions IPv4 /32 addresses only.
-                    return GatewayPacketResult::Dropped;
-                }
+                TunnResult::WriteToTunnelV6(_, _) => return GatewayPacketResult::Dropped,
             }
         }
         GatewayPacketResult::Dropped
+    }
+
+    /// Encrypt a reply only for the authenticated peer that owns its exact
+    /// reverse TCP/UDP flow. The packet must already be addressed to that
+    /// peer's assigned tunnel IP. This does not perform NAT or internet egress.
+    pub fn encapsulate_return_packet(
+        &mut self,
+        packet: &[u8],
+    ) -> Result<(SocketAddr, Vec<u8>), &'static str> {
+        let peer_key = self.flow_policy.authorize_return(packet, Instant::now())?;
+        let peer = self.peers.get_mut(&peer_key)
+            .ok_or("The flow owner is no longer a registered peer.")?;
+        let endpoint = peer.endpoint
+            .ok_or("The flow owner has no authenticated UDP endpoint.")?;
+        let mut output = vec![0u8; 65_535];
+        match peer._tunnel.encapsulate(packet, &mut output) {
+            TunnResult::WriteToNetwork(encrypted) => Ok((endpoint, encrypted.to_vec())),
+            TunnResult::Err(_) => Err("WireGuard could not encrypt the return packet."),
+            TunnResult::Done => Err("WireGuard did not produce a return packet."),
+            TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => {
+                Err("Unexpected tunnel output while encrypting a return packet.")
+            }
+        }
     }
 
     /// Return the most recently authenticated UDP endpoint for a peer.
@@ -265,9 +276,7 @@ impl MultiPeerSessionRegistry {
                     outgoing.push((endpoint, packet.to_vec()));
                     loop {
                         match peer._tunnel.decapsulate(None, &[], &mut output) {
-                            TunnResult::WriteToNetwork(queued) => {
-                                outgoing.push((endpoint, queued.to_vec()));
-                            }
+                            TunnResult::WriteToNetwork(queued) => outgoing.push((endpoint, queued.to_vec())),
                             TunnResult::Done | TunnResult::Err(_) => break,
                             TunnResult::WriteToTunnelV4(_, _) | TunnResult::WriteToTunnelV6(_, _) => break,
                         }
@@ -282,22 +291,14 @@ impl MultiPeerSessionRegistry {
         outgoing
     }
 
-    pub fn peer_count(&self) -> usize {
-        self.peers.len()
-    }
+    pub fn peer_count(&self) -> usize { self.peers.len() }
 
-    /// Number of tracked TCP/UDP flows; exposed for regression tests and diagnostics.
-    pub fn flow_count(&self) -> usize {
-        self.flow_policy.len()
-    }
+    pub fn flow_count(&self) -> usize { self.flow_policy.len() }
 
-    /// Resolve a WireGuard receiver-index hint to a registered peer.
-    /// This is only a lookup hint; BoringTun must still authenticate the packet.
     pub fn peer_for_receiver_index(&self, receiver_index: u32) -> Option<&str> {
         self.peer_by_index.get(&(receiver_index >> 8)).map(String::as_str)
     }
 
-    /// Parse a datagram for a receiver-index hint. Handshake initiation has none.
     pub fn receiver_index_hint(datagram: &[u8]) -> Result<Option<u32>, String> {
         match Tunn::parse_incoming_packet(datagram)
             .map_err(|_| "Malformed WireGuard packet.".to_string())?
@@ -311,17 +312,11 @@ impl MultiPeerSessionRegistry {
 }
 
 fn ipv4_source_matches(packet: &[u8], expected_source: Ipv4Addr) -> bool {
-    if packet.len() < 20 || packet[0] >> 4 != 4 {
-        return false;
-    }
+    if packet.len() < 20 || packet[0] >> 4 != 4 { return false; }
     let header_length = usize::from(packet[0] & 0x0f) * 4;
-    if header_length < 20 || packet.len() < header_length {
-        return false;
-    }
+    if header_length < 20 || packet.len() < header_length { return false; }
     let total_length = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    if total_length < header_length || total_length != packet.len() {
-        return false;
-    }
+    if total_length < header_length || total_length != packet.len() { return false; }
     let actual_source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     actual_source == expected_source
 }
@@ -347,23 +342,18 @@ mod tests {
         valid[2..4].copy_from_slice(&20u16.to_be_bytes());
         valid[12..16].copy_from_slice(&[10, 77, 0, 2]);
         assert!(ipv4_source_matches(&valid, expected));
-
         let mut short_total_length = valid.clone();
         short_total_length[2..4].copy_from_slice(&19u16.to_be_bytes());
         assert!(!ipv4_source_matches(&short_total_length, expected));
-
         let mut oversized_total_length = valid.clone();
         oversized_total_length[2..4].copy_from_slice(&21u16.to_be_bytes());
         assert!(!ipv4_source_matches(&oversized_total_length, expected));
-
         let mut invalid_header_length = valid.clone();
         invalid_header_length[0] = 0x44;
         assert!(!ipv4_source_matches(&invalid_header_length, expected));
-
         let mut wrong_source = valid.clone();
         wrong_source[12..16].copy_from_slice(&[10, 77, 0, 3]);
         assert!(!ipv4_source_matches(&wrong_source, expected));
-
         assert!(!ipv4_source_matches(&valid[..19], expected));
     }
 
@@ -379,10 +369,8 @@ mod tests {
         let (_, peer_a) = keypair(21);
         let (_, peer_b) = keypair(22);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-
         registry.add_peer(&peer_a, "10.77.0.2").unwrap();
         registry.add_peer(&peer_b, "10.77.0.3").unwrap();
-
         assert_eq!(registry.peer_count(), 2);
         assert!(registry.peer_owns_address(&peer_a, "10.77.0.2"));
         assert!(registry.peer_owns_address(&peer_b, "10.77.0.3"));
@@ -398,26 +386,9 @@ mod tests {
         let (remote_private, remote_public) = keypair(72);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
-
-        let remote_private_bytes: [u8; 32] = STANDARD
-            .decode(remote_private)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let gateway_public_bytes: [u8; 32] = STANDARD
-            .decode(gateway_public)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let mut remote = Tunn::new(
-            StaticSecret::from(remote_private_bytes),
-            PublicKey::from(gateway_public_bytes),
-            None,
-            None,
-            7,
-            None,
-        ).unwrap();
-
+        let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
+        let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
+        let mut remote = Tunn::new(StaticSecret::from(remote_private_bytes), PublicKey::from(gateway_public_bytes), None, None, 7, None).unwrap();
         let source = SocketAddr::from(([192, 0, 2, 10], 51820));
         let mut initiation_buffer = [0u8; 256];
         let initiation = match remote.format_handshake_initiation(&mut initiation_buffer, false) {
@@ -425,17 +396,11 @@ mod tests {
             other => panic!("Expected handshake initiation, got {other:?}"),
         };
         let response = registry.process_datagram(source, &initiation);
-        let GatewayPacketResult::SendToNetwork { packets, endpoint, .. } = response else {
-            panic!("Expected a handshake response.");
-        };
+        let GatewayPacketResult::SendToNetwork { packets, endpoint, .. } = response else { panic!("Expected a handshake response."); };
         assert_eq!(endpoint, source);
         assert_eq!(registry.peer_endpoint(&remote_public), None);
-
         let mut remote_output = [0u8; 256];
-        for packet in packets {
-            let _ = remote.decapsulate(Some(source.ip()), &packet, &mut remote_output);
-        }
-
+        for packet in packets { let _ = remote.decapsulate(Some(source.ip()), &packet, &mut remote_output); }
         let mut inner_packet = vec![0u8; 20];
         inner_packet[0] = 0x45;
         inner_packet[2..4].copy_from_slice(&20u16.to_be_bytes());
@@ -448,13 +413,9 @@ mod tests {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
             other => panic!("Expected encrypted WireGuard data, got {other:?}"),
         };
-
         let accepted = registry.process_datagram(source, &encrypted);
         assert!(matches!(accepted, GatewayPacketResult::DecapsulatedIpv4 { .. }));
         assert_eq!(registry.peer_endpoint(&remote_public), Some(source));
-
-        // A cryptographically valid packet must still be rejected if the peer
-        // spoofs another device's assigned tunnel address.
         inner_packet[12..16].copy_from_slice(&[10, 77, 0, 99]);
         let spoofed = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
@@ -471,11 +432,7 @@ mod tests {
         let (_, remote_public) = keypair(74);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
-
-        let result = registry.process_datagram(
-            SocketAddr::from(([203, 0, 113, 9], 40000)),
-            &[1, 2, 3, 4],
-        );
+        let result = registry.process_datagram(SocketAddr::from(([203, 0, 113, 9], 40000)), &[1, 2, 3, 4]);
         assert_eq!(result, GatewayPacketResult::Dropped);
         assert_eq!(registry.peer_endpoint(&remote_public), None);
     }
@@ -491,7 +448,6 @@ mod tests {
         let (_, peer_a) = keypair(32);
         let (_, peer_b) = keypair(33);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-
         registry.add_peer(&peer_a, "10.77.0.2").unwrap();
         assert!(registry.add_peer(&peer_a, "10.77.0.3").is_err());
         assert!(registry.add_peer(&peer_b, "10.77.0.2").is_err());
@@ -503,7 +459,6 @@ mod tests {
         let (gateway_private, _) = keypair(41);
         let (_, peer_a) = keypair(42);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-
         assert!(registry.add_peer(&peer_a, "10.77.1.2").is_err());
         assert!(registry.add_peer("not-base64", "10.77.0.2").is_err());
         assert!(registry.add_peer(&peer_a, "10.77.0.1").is_err());
@@ -516,7 +471,6 @@ mod tests {
         let (_, peer_a) = keypair(52);
         let (_, peer_b) = keypair(53);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-
         registry.add_peer(&peer_a, "10.77.0.2").unwrap();
         registry.add_peer(&peer_b, "10.77.0.3").unwrap();
         assert!(registry.remove_peer(&peer_a));
@@ -536,7 +490,6 @@ mod tests {
         let (_, peer_c) = keypair(64);
         let (_, peer_d) = keypair(65);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-
         registry.add_peer(&peer_a, "10.77.0.2").unwrap();
         registry.add_peer(&peer_b, "10.77.0.3").unwrap();
         registry.add_peer(&peer_c, "10.77.0.4").unwrap();

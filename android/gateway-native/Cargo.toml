@@ -20,6 +20,9 @@ tokio = { version = "1.31", features = ["rt", "sync", "macros", "net", "time"] }
 toml = "0.7"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+futures = "0.3"
+etherparse = "0.16"
+netstack-smoltcp = "=0.2.5"
 
 [profile.release]
 opt-level = "s"

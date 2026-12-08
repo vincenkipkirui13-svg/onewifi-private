@@ -269,8 +269,98 @@ fn removing_peer_revokes_its_live_flow_state_without_affecting_other_peers() {
         send_raw_inner(&mut peer_b, &mut registry, b_endpoint, &udp_inner([10, 77, 0, 3], 51002)),
         GatewayPacketResult::DecapsulatedIpv4 {
             packet: udp_inner([10, 77, 0, 3], 51002),
-            destination: "10.77.0.3".parse().unwrap(),
+            destination: "1.1.1.1".parse().unwrap(),
         }
     );
     assert_eq!(registry.flow_count(), 1);
+}
+
+
+/// Exercises one authenticated UDP flow across WireGuard decapsulation,
+/// the isolated userspace stack, and authenticated return encapsulation.
+/// No real internet socket or NAT is involved in this deterministic test.
+#[tokio::test]
+async fn authenticated_wireguard_udp_flow_round_trips_through_userspace_stack() {
+    use etherparse::PacketBuilder;
+    use futures::{SinkExt, StreamExt};
+    use netstack_smoltcp::StackBuilder;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Duration;
+
+    let (gateway_private, gateway_public) = keypair(151);
+    let (remote_private, remote_public) = keypair(152);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+    let endpoint = SocketAddr::from(([192, 0, 2, 71], 46001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, endpoint);
+
+    let peer_ip = Ipv4Addr::new(10, 77, 0, 2);
+    let server_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let request = b"onewifi-request";
+    let builder = PacketBuilder::ipv4(peer_ip.octets(), server_ip.octets(), 64)
+        .udp(41000, 53);
+    let mut outbound = Vec::with_capacity(builder.size(request.len()));
+    builder.write(&mut outbound, request).unwrap();
+
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &outbound);
+    let GatewayPacketResult::DecapsulatedIpv4 { packet, destination } = accepted else {
+        panic!("Expected authenticated IPv4 packet from the registered peer.");
+    };
+    assert_eq!(destination, server_ip);
+
+    let (stack, runner, udp, _tcp) = StackBuilder::default()
+        .stack_buffer_size(8)
+        .udp_buffer_size(8)
+        .enable_udp(true)
+        .enable_tcp(false)
+        .build()
+        .expect("build isolated UDP stack");
+    assert!(runner.is_none(), "UDP-only mode must not require a TCP runner");
+
+    let (mut stack_sink, mut stack_stream) = stack.split();
+    let (udp_read, mut udp_write) = udp.expect("UDP socket").split();
+    stack_sink.send(packet).await.expect("inject authenticated IP packet");
+
+    let (datagram, _udp_read) = tokio::time::timeout(
+        Duration::from_secs(2),
+        udp_read.into_future(),
+    ).await.expect("userspace stack did not extract UDP");
+    let (payload, local, remote_addr) = datagram.expect("UDP datagram");
+    assert_eq!(payload, request);
+    assert_eq!(local, SocketAddr::new(IpAddr::V4(peer_ip), 41000));
+    assert_eq!(remote_addr, SocketAddr::new(IpAddr::V4(server_ip), 53));
+
+    let response = b"onewifi-response";
+    udp_write.send((
+        response.to_vec(),
+        remote_addr,
+        local,
+    )).await.expect("inject synthetic UDP reply");
+
+    let returned_ip_packet = tokio::time::timeout(
+        Duration::from_secs(2),
+        stack_stream.next(),
+    ).await.expect("userspace stack did not emit the UDP reply")
+        .expect("stack output stream closed")
+        .expect("valid IP reply packet");
+
+    let (reply_endpoint, encrypted_reply) = registry
+        .encapsulate_return_packet(&returned_ip_packet)
+        .expect("only the flow-owning authenticated peer may receive the reply");
+    assert_eq!(reply_endpoint, endpoint);
+
+    let mut decrypted = vec![0u8; 65_535];
+    match remote.decapsulate(Some(endpoint.ip()), &encrypted_reply, &mut decrypted) {
+        TunnResult::WriteToTunnelV4(packet, _) => {
+            assert_eq!(packet, returned_ip_packet);
+        }
+        other => panic!("Expected encrypted UDP reply for the remote peer, got {other:?}"),
+    }
+
+    assert!(registry.remove_peer(&remote_public));
+    assert!(
+        registry.encapsulate_return_packet(&returned_ip_packet).is_err(),
+        "a revoked peer must not receive a late return packet"
+    );
 }
