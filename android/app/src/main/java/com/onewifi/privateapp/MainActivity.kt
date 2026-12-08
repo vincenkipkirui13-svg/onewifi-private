@@ -1,9 +1,12 @@
 package com.onewifi.privateapp
 
+import android.Manifest
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -82,6 +85,15 @@ class MainActivity : ComponentActivity() {
             } else {
                 "VPN permission was not granted. No connection has been started."
             }
+        }
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                gatewayLeaseMessage =
+                    "Notification permission was denied. Android may hide the gateway service notification, but the service can still run."
+            }
+            activateGatewayAfterNotificationPermission()
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -227,6 +239,17 @@ class MainActivity : ComponentActivity() {
 
     private fun activateThisPhoneAsGateway() {
         if (gatewayLeaseBusy) return
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
+        activateGatewayAfterNotificationPermission()
+    }
+
+    private fun activateGatewayAfterNotificationPermission() {
+        if (gatewayLeaseBusy) return
         gatewayLeaseBusy = true
         gatewayLeaseMessage = "Requesting the temporary Home Gateway role…"
         lifecycleScope.launch {
@@ -239,7 +262,7 @@ class MainActivity : ComponentActivity() {
                     isHomeGateway = true
                     activeGatewayName = result.deviceName
                     GatewayForegroundService.startMonitoring(this@MainActivity)
-                    gatewayLeaseMessage = result.message + " When the experimental listener is running, its foreground service renews the lease and stops safely if this phone loses the role. Internet forwarding is not ready yet."
+                    gatewayLeaseMessage = result.message + " The foreground service monitors the gateway lease and home Wi-Fi. Internet forwarding is not ready yet."
                 }
             } catch (error: Exception) {
                 gatewayLeaseMessage = error.message ?: "Could not activate this phone as Home Gateway."
