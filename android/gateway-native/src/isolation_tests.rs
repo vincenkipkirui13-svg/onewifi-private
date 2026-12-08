@@ -325,7 +325,7 @@ async fn authenticated_wireguard_udp_flow_round_trips_through_userspace_stack() 
     let (datagram, _udp_read) = tokio::time::timeout(
         Duration::from_secs(2),
         udp_read.into_future(),
-    ).await.expect("userspace stack did not extract UDP").;
+    ).await.expect("userspace stack did not extract UDP");
     let (payload, local, remote_addr) = datagram.expect("UDP datagram");
     assert_eq!(payload, request);
     assert_eq!(local, SocketAddr::new(IpAddr::V4(peer_ip), 41000));
