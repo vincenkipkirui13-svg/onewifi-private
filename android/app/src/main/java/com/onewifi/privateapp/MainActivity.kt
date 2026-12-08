@@ -143,7 +143,13 @@ class MainActivity : ComponentActivity() {
                         val heartbeat = DeviceHeartbeatApi().sendHeartbeat(ONEWIFI_SERVICE_URL, credential)
                         val wasHomeGateway = isHomeGateway
                         isHomeGateway = heartbeat.approved && heartbeat.isHomeGateway
-                        if (wasHomeGateway && !isHomeGateway) GatewayForegroundService.stop(this@MainActivity)
+                        if (wasHomeGateway && !isHomeGateway) {
+                            GatewayForegroundService.stop(this@MainActivity)
+                        } else if (isHomeGateway) {
+                            // Reconcile the foreground lease/Wi-Fi monitor whenever the owner
+                            // reopens the app. The service is idempotent while already active.
+                            GatewayForegroundService.startMonitoring(this@MainActivity)
+                        }
                         isApprovedRemoteDevice = heartbeat.approved && !heartbeat.isHomeGateway
                         if (isHomeGateway) {
                             refreshGatewayPeerQueue(credential)
@@ -232,6 +238,7 @@ class MainActivity : ComponentActivity() {
                     val result = GatewayLeaseApi().activate(ONEWIFI_SERVICE_URL, credential)
                     isHomeGateway = true
                     activeGatewayName = result.deviceName
+                    GatewayForegroundService.startMonitoring(this@MainActivity)
                     gatewayLeaseMessage = result.message + " When the experimental listener is running, its foreground service renews the lease and stops safely if this phone loses the role. Internet forwarding is not ready yet."
                 }
             } catch (error: Exception) {
@@ -535,7 +542,7 @@ private fun OnewifiScreen(
                             enabled = !gatewayLeaseBusy && isHomeGateway
                         ) { Text("Release Home Gateway role") }
                         Text(
-                            "Only one approved phone can hold the role at a time. While the experimental listener is running, its foreground service renews the 90-second lease and stops if the role is replaced or renewal is lost. If the listener is not running, keep this app open for the normal heartbeat. This role does not mean internet forwarding is ready.",
+                            "Only one approved phone can hold the role at a time. Its foreground service can monitor the 90-second lease and validated home Wi-Fi even when no peers are waiting. The experimental listener is separate, and internet forwarding is not ready.",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
