@@ -78,12 +78,6 @@ mod tests {
     use super::*;
     use smoltcp::iface::SocketStorage;
 
-    fn fixed_set() -> (Vec<SocketStorage<'static>>, SocketOwners) {
-        // The storage is borrowed by SocketSet in each test, so callers create
-        // it locally rather than using this helper. This function documents the
-        // exact fixed-size backing allocation used by the prototype.
-        (Vec::with_capacity(MAX_TCP_SOCKETS_GLOBAL), Vec::new())
-    }
 
     #[test]
     fn rejects_invalid_peer_ids_without_allocating_sockets() {
