@@ -273,7 +273,7 @@ mod tests {
             .expect("valid emitted IPv4 packet");
         let parsed = etherparse::PacketHeaders::from_ip_slice(&reply_packet)
             .expect("reply must be a valid IP packet");
-        assert!(parsed.ip.is_some(), "reply must contain an IP header");
+        assert!(parsed.net.is_some(), "reply must contain an IP header");
 
         let udp_header = match parsed.transport.expect("UDP response header") {
             etherparse::TransportHeader::Udp(header) => header,
@@ -283,5 +283,4 @@ mod tests {
         assert_eq!(udp_header.destination_port, 41000);
         assert!(matches!(parsed.payload, etherparse::PayloadSlice::Udp(body) if body == &response_buffer[..response_length]));
     }
-
 }
