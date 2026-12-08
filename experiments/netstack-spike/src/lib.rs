@@ -204,4 +204,83 @@ mod tests {
             "emitted UDP payload must match the response bytes"
         );
     }
+
+    #[tokio::test]
+    async fn udp_stack_flow_uses_a_real_bound_socket_and_returns_reply_to_peer() {
+        use tokio::net::UdpSocket;
+        use std::time::Duration;
+
+        let (stack, _runner, udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+            .stack_buffer_size(8)
+            .udp_buffer_size(8)
+            .enable_udp(true)
+            .enable_tcp(false)
+            .build()
+            .expect("build UDP-only candidate");
+        let (mut stack_sink, mut stack_stream) = stack.split();
+        let (udp_read, mut udp_write) = udp.expect("UDP interface").split();
+
+        // A local echo server stands in for a deterministic upstream UDP service.
+        // The egress socket is a distinct socket, as it will be when Android
+        // supplies a Wi-Fi-bound descriptor to the gateway.
+        let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 256];
+            let (length, source) = upstream.recv_from(&mut buffer).await.unwrap();
+            upstream.send_to(&buffer[..length], source).await.unwrap();
+        });
+        let egress = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+
+        let peer_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let logical_server_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let peer_socket = SocketAddr::new(IpAddr::V4(peer_ip), 41000);
+        let logical_server = SocketAddr::new(IpAddr::V4(logical_server_ip), 53);
+        let request = b"onewifi-real-udp-egress";
+        let packet = udp_ipv4_packet(peer_ip, logical_server_ip, 41000, 53, request);
+        stack_sink.send(packet).await.expect("inject peer IP packet");
+
+        let (datagram, _udp_read) = tokio::time::timeout(
+            Duration::from_secs(2),
+            udp_read.into_future(),
+        ).await.expect("stack did not extract peer UDP datagram");
+        let (payload, local, remote) = datagram.expect("valid extracted datagram");
+        assert_eq!(payload, request);
+        assert_eq!(local, peer_socket);
+        assert_eq!(remote, logical_server);
+
+        egress.send_to(&payload, upstream_address).await
+            .expect("send extracted payload through bound egress socket");
+        let mut response_buffer = [0u8; 256];
+        let (response_length, response_source) = tokio::time::timeout(
+            Duration::from_secs(2),
+            egress.recv_from(&mut response_buffer),
+        ).await.expect("upstream UDP response timed out").unwrap();
+        assert_eq!(response_source, upstream_address);
+        upstream_task.await.unwrap();
+
+        udp_write.send((
+            response_buffer[..response_length].to_vec(),
+            remote,
+            local,
+        )).await.expect("inject upstream response for the owning peer");
+
+        let reply_packet = tokio::time::timeout(
+            Duration::from_secs(2),
+            stack_stream.next(),
+        ).await.expect("stack did not emit peer reply")
+            .expect("stack output stream closed")
+            .expect("valid emitted IPv4 packet");
+        let parsed = etherparse::PacketHeaders::from_ip_slice(&reply_packet)
+            .expect("reply must be a valid IP packet");
+        assert!(parsed.net.is_some(), "reply must contain an IP header");
+
+        let udp_header = match parsed.transport.expect("UDP response header") {
+            etherparse::TransportHeader::Udp(header) => header,
+            _ => panic!("expected UDP response"),
+        };
+        assert_eq!(udp_header.source_port, 53);
+        assert_eq!(udp_header.destination_port, 41000);
+        assert!(matches!(parsed.payload, etherparse::PayloadSlice::Udp(body) if body == &response_buffer[..response_length]));
+    }
 }
