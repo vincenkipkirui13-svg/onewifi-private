@@ -58,6 +58,9 @@ internal class GatewayForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
+                if (!serviceActive.compareAndSet(false, true)) {
+                    return START_NOT_STICKY
+                }
                 startAsForeground()
                 worker.execute { runGateway(config, startId) }
             }
@@ -86,7 +89,7 @@ internal class GatewayForegroundService : Service() {
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
 
-            // Do not open the home UDP listener unless this phone currently owns
+            // Do not monitor or open a listener unless this phone currently owns
             // an approved, unexpired server-side gateway lease.
             val credential = DeviceKeyStore(this).getDeviceCredential()
                 ?: throw IllegalStateException("This phone has no enrolled device credential.")
@@ -95,6 +98,22 @@ internal class GatewayForegroundService : Service() {
             }
             check(initialHeartbeat.approved && initialHeartbeat.isHomeGateway) {
                 "This phone no longer holds the active Home Gateway role."
+            }
+
+            if (config.isBlank()) {
+                val selectedNetwork = HomeWifiNetworkSelector(this).requireValidatedHomeWifi()
+                networkMonitor = HomeGatewayNetworkMonitor(this, selectedNetwork) { reason ->
+                    lastStatusMessage = reason
+                    android.util.Log.w(TAG, reason)
+                    requestStop()
+                }
+                networkMonitor.start()
+                startLeaseMonitor(credential)
+                lastStatusMessage = "Home Gateway role monitored on validated Wi-Fi. No peer listener is running."
+                while (!stopping.get()) {
+                    Thread.sleep(1_000)
+                }
+                return
             }
 
             handle = NativeGatewayBridge.create()
@@ -152,6 +171,7 @@ internal class GatewayForegroundService : Service() {
                 }
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
+            serviceActive.set(false)
             stopSelf(startId)
         }
     }
@@ -243,6 +263,7 @@ internal class GatewayForegroundService : Service() {
 
     companion object {
         @Volatile private var activeNativeHandle: Long = 0L
+        private val serviceActive = AtomicBoolean(false)
         @Volatile private var lastStatusMessage: String = "Experimental UDP listener has not been started."
 
         fun statusMessage(): String {
@@ -274,12 +295,22 @@ internal class GatewayForegroundService : Service() {
             config
         }
 
+        /** Start lease + home-Wi-Fi monitoring without requiring a peer queue. */
+        fun startMonitoring(context: Context) {
+            startInternal(context, "")
+        }
+
         /** Must be called from a visible Activity after owner approval and peer config validation. */
         fun start(context: Context, privateConfigToml: String) {
             require(privateConfigToml.isNotBlank()) { "Gateway configuration is required." }
+            startInternal(context, privateConfigToml)
+        }
+
+        private fun startInternal(context: Context, config: String) {
             synchronized(this) {
+                if (serviceActive.get()) return
                 check(pendingConfig == null) { "A gateway start request is already pending." }
-                pendingConfig = privateConfigToml
+                pendingConfig = config
             }
             val intent = Intent(context, GatewayForegroundService::class.java).setAction(ACTION_START)
             try {
