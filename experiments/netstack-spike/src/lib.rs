@@ -1,6 +1,8 @@
 //! Isolated compile/API and packet-path probe for candidate user-space stacks.
 //! This crate is not linked into the Android app or production gateway.
 
+pub mod tcp_admission;
+
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
     let (_stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(64)
