@@ -20,6 +20,8 @@ tokio = { version = "1.31", features = ["rt", "sync", "macros", "net", "time"] }
 toml = "0.7"
 tracing = { version = "0.1", features = ["release_max_level_debug"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] }
+# Isolated gateway egress stack candidate; not wired into packet handling yet.
+nym-smol-core = "=1.21.6"
 
 [profile.release]
 opt-level = "s"
