@@ -1,6 +1,7 @@
 //! Isolated compile/API and packet-path probe for candidate user-space stacks.
 //! This crate is not linked into the Android app or production gateway.
 
+pub mod flow_registry;
 pub mod tcp_admission;
 
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
