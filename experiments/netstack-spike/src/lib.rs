@@ -449,8 +449,10 @@ mod tests {
             assert!(length >= 12, "DNS header must be present");
             assert_eq!(&query[0..2], &[0x12, 0x34], "DNS transaction ID");
             assert_eq!(&query[4..6], &[0, 1], "one DNS question");
-            assert!(query[..length].windows(11).any(|w| w == b"example.com"),
-                "query must ask for example.com");
+            assert!(query[12..length].windows(13).any(|w| w == [
+                0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+                0x03, b'c', b'o', b'm', 0x00,
+            ]), "query must ask for example.com");
 
             let mut response = query[..length].to_vec();
             response[2..4].copy_from_slice(&[0x81, 0x80]);
