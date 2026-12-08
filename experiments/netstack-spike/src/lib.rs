@@ -283,4 +283,143 @@ mod tests {
         assert_eq!(udp_header.destination_port, 41000);
         assert!(matches!(parsed.payload, etherparse::PayloadSlice::Udp(body) if body == &response_buffer[..response_length]));
     }
+
+
+    fn tcp_ipv4_packet(
+        src: Ipv4Addr,
+        dst: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        sequence: u32,
+        acknowledgment: Option<u32>,
+        syn: bool,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut builder = PacketBuilder::ipv4(src.octets(), dst.octets(), 64)
+            .tcp(src_port, dst_port, sequence, 4096);
+        if syn {
+            builder = builder.syn();
+        }
+        if let Some(ack) = acknowledgment {
+            builder = builder.ack(ack);
+        }
+        if !payload.is_empty() {
+            builder = builder.psh();
+        }
+        let mut packet = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut packet, payload).expect("build TCP packet");
+        packet
+    }
+
+    #[tokio::test]
+    async fn tcp_stack_flow_uses_a_real_socket_and_returns_reply_to_peer() {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener as TokioTcpListener, TcpStream as TokioTcpStream};
+
+        let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
+            .stack_buffer_size(16)
+            .tcp_buffer_size(16)
+            .tcp_recv_buffer_size(4096)
+            .tcp_send_buffer_size(4096)
+            .enable_udp(false)
+            .enable_tcp(true)
+            .build()
+            .expect("build bounded TCP candidate");
+        tokio::spawn(runner.expect("TCP runner"));
+
+        let (mut stack_sink, mut stack_stream) = stack.split();
+        let mut tcp_listener = tcp_listener.expect("TCP listener");
+        let peer_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let logical_server_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let peer_port = 42000;
+        let server_port = 8080;
+        let peer_isn = 1000;
+
+        stack_sink.send(tcp_ipv4_packet(
+            peer_ip, logical_server_ip, peer_port, server_port,
+            peer_isn, None, true, &[],
+        )).await.expect("inject peer SYN");
+
+        let syn_ack = tokio::time::timeout(Duration::from_secs(2), stack_stream.next())
+            .await.expect("TCP SYN-ACK timed out")
+            .expect("stack output closed")
+            .expect("valid SYN-ACK packet");
+        let parsed = etherparse::PacketHeaders::from_ip_slice(&syn_ack)
+            .expect("parse SYN-ACK");
+        let server_isn = match parsed.transport.expect("TCP transport") {
+            etherparse::TransportHeader::Tcp(header) => {
+                assert!(header.syn && header.ack, "expected SYN-ACK flags");
+                header.sequence_number
+            }
+            _ => panic!("expected TCP SYN-ACK"),
+        };
+
+        stack_sink.send(tcp_ipv4_packet(
+            peer_ip, logical_server_ip, peer_port, server_port,
+            peer_isn + 1, Some(server_isn + 1), false, &[],
+        )).await.expect("inject peer handshake ACK");
+
+        let (mut peer_stream, local, remote) = tokio::time::timeout(
+            Duration::from_secs(2), tcp_listener.next(),
+        ).await.expect("TCP listener did not accept peer")
+            .expect("TCP listener stream ended");
+        assert_eq!(local, SocketAddr::new(IpAddr::V4(peer_ip), peer_port));
+        assert_eq!(remote, SocketAddr::new(IpAddr::V4(logical_server_ip), server_port));
+
+        let upstream = TokioTcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let upstream_address = upstream.local_addr().unwrap();
+        let upstream_task = tokio::spawn(async move {
+            let (mut socket, _) = upstream.accept().await.unwrap();
+            let mut request = [0u8; 64];
+            let length = socket.read(&mut request).await.unwrap();
+            socket.write_all(&request[..length]).await.unwrap();
+        });
+
+        let request = b"onewifi-tcp-egress";
+        stack_sink.send(tcp_ipv4_packet(
+            peer_ip, logical_server_ip, peer_port, server_port,
+            peer_isn + 1, Some(server_isn + 1), false, request,
+        )).await.expect("inject peer TCP payload");
+
+        let mut peer_request = [0u8; 64];
+        let request_length = tokio::time::timeout(
+            Duration::from_secs(2), peer_stream.read(&mut peer_request),
+        ).await.expect("TCP stack did not deliver peer payload")
+            .expect("read peer TCP payload");
+        assert_eq!(&peer_request[..request_length], request);
+
+        let mut egress = TokioTcpStream::connect(upstream_address).await
+            .expect("connect through independent TCP egress socket");
+        egress.write_all(&peer_request[..request_length]).await
+            .expect("forward peer bytes to upstream TCP socket");
+        let mut response = [0u8; 64];
+        let response_length = tokio::time::timeout(
+            Duration::from_secs(2), egress.read(&mut response),
+        ).await.expect("upstream TCP response timed out")
+            .expect("read upstream TCP response");
+        upstream_task.await.expect("upstream server task");
+
+        peer_stream.write_all(&response[..response_length]).await
+            .expect("inject upstream response into owning peer TCP stream");
+
+        let reply_packet = tokio::time::timeout(Duration::from_secs(2), stack_stream.next())
+            .await.expect("TCP stack did not emit peer reply")
+            .expect("stack output stream closed")
+            .expect("valid emitted TCP packet");
+        let parsed = etherparse::PacketHeaders::from_ip_slice(&reply_packet)
+            .expect("parse emitted TCP reply");
+        match parsed.transport.expect("TCP response header") {
+            etherparse::TransportHeader::Tcp(header) => {
+                assert_eq!(header.source_port, server_port);
+                assert_eq!(header.destination_port, peer_port);
+            }
+            _ => panic!("expected emitted TCP response"),
+        }
+        assert!(matches!(
+            parsed.payload,
+            etherparse::PayloadSlice::Tcp(body) if body == &response[..response_length]
+        ));
+    }
+
 }
