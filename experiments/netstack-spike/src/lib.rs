@@ -422,4 +422,102 @@ mod tests {
         ));
     }
 
+
+
+    #[tokio::test]
+    async fn dns_query_uses_udp_egress_and_returns_a_dns_answer_to_peer() {
+        use std::time::Duration;
+        use tokio::net::UdpSocket;
+
+        let (stack, _runner, udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+            .stack_buffer_size(8)
+            .udp_buffer_size(8)
+            .enable_udp(true)
+            .enable_tcp(false)
+            .build()
+            .expect("build DNS UDP candidate");
+        let (mut stack_sink, mut stack_stream) = stack.split();
+        let (udp_read, mut udp_write) = udp.expect("UDP interface").split();
+
+        // Deterministic DNS fixture: example.com A -> 93.184.216.34.
+        // This validates DNS-shaped transport, not recursive DNS service.
+        let dns_upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let dns_address = dns_upstream.local_addr().unwrap();
+        let dns_task = tokio::spawn(async move {
+            let mut query = [0u8; 512];
+            let (length, source) = dns_upstream.recv_from(&mut query).await.unwrap();
+            assert!(length >= 12, "DNS header must be present");
+            assert_eq!(&query[0..2], &[0x12, 0x34], "DNS transaction ID");
+            assert_eq!(&query[4..6], &[0, 1], "one DNS question");
+            assert!(query[..length].windows(11).any(|w| w == b"example.com"),
+                "query must ask for example.com");
+
+            let mut response = query[..length].to_vec();
+            response[2..4].copy_from_slice(&[0x81, 0x80]);
+            response[6..8].copy_from_slice(&[0, 1]);
+            response.extend_from_slice(&[
+                0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x3c, 0x00, 0x04,
+                93, 184, 216, 34,
+            ]);
+            dns_upstream.send_to(&response, source).await.unwrap();
+        });
+        let egress = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+
+        let peer_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let resolver_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let peer = SocketAddr::new(IpAddr::V4(peer_ip), 53000);
+        let resolver = SocketAddr::new(IpAddr::V4(resolver_ip), 53);
+        let query = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+            0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let packet = udp_ipv4_packet(peer_ip, resolver_ip, 53000, 53, &query);
+        stack_sink.send(packet).await.expect("inject DNS query packet");
+
+        let (datagram, _udp_read) = tokio::time::timeout(
+            Duration::from_secs(2), udp_read.into_future(),
+        ).await.expect("DNS query was not extracted");
+        let (payload, local, remote) = datagram.expect("valid DNS datagram");
+        assert_eq!(payload, query);
+        assert_eq!(local, peer);
+        assert_eq!(remote, resolver);
+
+        egress.send_to(&payload, dns_address).await
+            .expect("send DNS query through independent egress socket");
+        let mut response_buffer = [0u8; 512];
+        let (response_length, source) = tokio::time::timeout(
+            Duration::from_secs(2), egress.recv_from(&mut response_buffer),
+        ).await.expect("DNS response timed out").unwrap();
+        assert_eq!(source, dns_address);
+        dns_task.await.expect("DNS fixture task");
+
+        let response = &response_buffer[..response_length];
+        assert_eq!(&response[0..2], &[0x12, 0x34], "response transaction ID");
+        assert_eq!(&response[2..4], &[0x81, 0x80], "successful DNS response flags");
+        assert_eq!(&response[6..8], &[0, 1], "one DNS answer");
+        assert!(response.ends_with(&[93, 184, 216, 34]), "expected A record address");
+
+        udp_write.send((response.to_vec(), remote, local)).await
+            .expect("return DNS response to original peer flow");
+        let reply = tokio::time::timeout(Duration::from_secs(2), stack_stream.next())
+            .await.expect("DNS reply IP packet timed out")
+            .expect("stack output stream closed")
+            .expect("valid DNS reply IP packet");
+        let parsed = etherparse::PacketHeaders::from_ip_slice(&reply)
+            .expect("parse DNS reply packet");
+        let udp_header = match parsed.transport.expect("DNS UDP header") {
+            etherparse::TransportHeader::Udp(header) => header,
+            _ => panic!("expected UDP DNS response"),
+        };
+        assert_eq!(udp_header.source_port, 53);
+        assert_eq!(udp_header.destination_port, 53000);
+        assert!(matches!(
+            parsed.payload,
+            etherparse::PayloadSlice::Udp(body) if body == response
+        ));
+    }
+
 }
