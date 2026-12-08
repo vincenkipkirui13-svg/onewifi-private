@@ -207,10 +207,14 @@ impl MultiPeerSessionRegistry {
                         packets,
                     };
                 }
-                TunnResult::WriteToTunnelV4(packet, destination) => {
+                TunnResult::WriteToTunnelV4(packet, _tunnel_address) => {
                     if !ipv4_source_matches(packet, peer.assigned_ip) {
                         return GatewayPacketResult::Dropped;
                     }
+                    // BoringTun's auxiliary IPv4 address is the tunnel-side
+                    // source/peer address, not the packet's remote destination.
+                    // Read the actual destination from the validated IPv4 header.
+                    let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
                     if packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17)
                         && self.flow_policy.authorize_outbound(
                             &peer_key,
