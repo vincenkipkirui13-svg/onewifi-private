@@ -21,12 +21,8 @@ internal class HomeGatewayNetworkMonitor(
     private val stopped = AtomicBoolean(false)
 
     private val wifiCallback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) {
-            if (network != selectedNetwork) {
-                fail("A different Wi-Fi network became available; the gateway was stopped.")
-            }
-        }
-
+        // A request callback can report other available Wi-Fi networks too.
+        // Their availability alone does not mean the socket's selected network changed.
         override fun onLost(network: Network) {
             if (network == selectedNetwork) {
                 fail("The selected home Wi-Fi disconnected; the gateway was stopped.")
