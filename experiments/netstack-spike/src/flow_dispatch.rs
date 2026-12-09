@@ -73,12 +73,15 @@ impl FlowDispatcher {
         authenticated_peer_id: &str,
         packet: &[u8],
     ) -> Result<ParsedIpv4Packet, IngressDispatchError> {
-        let parsed = parse_ipv4_tcp_udp(packet)
-            .map_err(IngressDispatchError::InvalidPacket)?;
+        // Reject unknown identities before spending work parsing attacker-controlled
+        // packet bytes. The identity must already have been authenticated by the
+        // encrypted tunnel layer before this method is called.
         let assigned_ip = self.peers.iter()
             .find(|(id, _)| id == authenticated_peer_id)
             .map(|(_, ip)| *ip)
             .ok_or(IngressDispatchError::UnauthorizedPeer)?;
+        let parsed = parse_ipv4_tcp_udp(packet)
+            .map_err(IngressDispatchError::InvalidPacket)?;
         if parsed.flow.source_ip != assigned_ip {
             return Err(IngressDispatchError::SourceAddressMismatch);
         }
@@ -189,6 +192,14 @@ mod tests {
             Err(IngressDispatchError::InvalidPacket(PacketError::InvalidHeaderChecksum))
         );
         assert_eq!(dispatcher.flow_count(), 1, "rejected packets must not consume flow slots");
+
+        // Authentication is checked before parsing untrusted bytes, so an
+        // unknown peer cannot use parser errors as an ingress oracle.
+        assert_eq!(
+            dispatcher.register_ipv4_packet("unknown-peer", &[0u8; 1]),
+            Err(IngressDispatchError::UnauthorizedPeer)
+        );
+        assert_eq!(dispatcher.flow_count(), 1, "unauthorized input must not consume flow slots");
     }
 
     #[test]
