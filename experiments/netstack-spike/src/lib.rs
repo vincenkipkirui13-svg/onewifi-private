@@ -578,13 +578,13 @@ mod tests {
             .await
             .expect("inject only the validated packet into smoltcp");
 
-        let datagram = tokio::time::timeout(
+        let (datagram, _udp_read) = tokio::time::timeout(
             Duration::from_secs(2),
             udp_read.into_future(),
         )
         .await
         .expect("validated packet did not reach UDP stack");
-        let (payload, local, remote) = datagram.expect("valid UDP datagram").expect("UDP stream item");
+        let (payload, local, remote) = datagram.expect("valid UDP datagram");
         assert_eq!(payload, b"authenticated-ingress");
         assert_eq!(local, SocketAddr::new(IpAddr::V4(assigned_ip), 41000));
         assert_eq!(remote, SocketAddr::new(IpAddr::V4(destination_ip), 53));
