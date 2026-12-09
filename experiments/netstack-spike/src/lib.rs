@@ -156,7 +156,7 @@ mod tests {
         assert!(runner.is_none(), "UDP-only mode should not need TCP runner");
 
         let (mut stack_sink, mut stack_stream) = stack.split();
-        let (udp_read, mut udp_write) = udp.expect("UDP interface").split();
+        let (mut udp_read, mut udp_write) = udp.expect("UDP interface").split();
 
         let peer = Ipv4Addr::new(10, 77, 0, 2);
         let server = Ipv4Addr::new(1, 1, 1, 1);
