@@ -74,6 +74,18 @@ jobs:
       - name: Assemble debug APK
         run: gradle -p android :app:assembleDebug
 
+      - name: Verify WireGuard VPN service and arm64 engine are packaged
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK="android/app/build/outputs/apk/debug/app-debug.apk"
+          AAPT="$ANDROID_HOME/build-tools/35.0.0/aapt"
+          "$AAPT" dump xmltree "$APK" AndroidManifest.xml > /tmp/onewifi-merged-manifest.txt
+          grep -Fq 'com.wireguard.android.backend.GoBackend$VpnService' /tmp/onewifi-merged-manifest.txt
+          grep -Fq 'android.permission.BIND_VPN_SERVICE' /tmp/onewifi-merged-manifest.txt
+          grep -Fq 'android.net.VpnService' /tmp/onewifi-merged-manifest.txt
+          unzip -Z1 "$APK" | grep -Fxq 'lib/arm64-v8a/libwg-go.so'
+
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:
