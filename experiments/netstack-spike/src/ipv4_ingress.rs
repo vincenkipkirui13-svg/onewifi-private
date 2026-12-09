@@ -14,6 +14,7 @@ pub enum PacketError {
     InvalidTotalLength,
     InvalidHeaderChecksum,
     InvalidTransportChecksum,
+    ReservedFragmentFlag,
     FragmentedPacket,
     UnsupportedProtocol,
     TruncatedTransportHeader,
@@ -54,8 +55,12 @@ pub fn parse_ipv4_tcp_udp(packet: &[u8]) -> Result<ParsedIpv4Packet, PacketError
         return Err(PacketError::InvalidHeaderChecksum);
     }
 
-    // Reject MF and non-zero fragment offsets. DF (0x4000) is permitted.
+    // The high bit is reserved and must be zero. DF (0x4000) is permitted.
     let fragment_field = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment_field & 0x8000 != 0 {
+        return Err(PacketError::ReservedFragmentFlag);
+    }
+    // Reject MF and non-zero fragment offsets.
     if fragment_field & 0x3fff != 0 {
         return Err(PacketError::FragmentedPacket);
     }
@@ -285,7 +290,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_fragments_and_unsupported_protocols() {
+    fn rejects_reserved_flag_fragments_and_unsupported_protocols() {
+        let mut reserved_flag = udp_packet();
+        reserved_flag[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        recompute_ipv4_checksum(&mut reserved_flag);
+        assert_eq!(parse_ipv4_tcp_udp(&reserved_flag), Err(PacketError::ReservedFragmentFlag));
+
         let mut fragment = udp_packet();
         fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
         recompute_ipv4_checksum(&mut fragment);
