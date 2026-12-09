@@ -5,7 +5,7 @@
 //! route packets into a WireGuard tunnel. A caller should use one socket per
 //! tracked flow so replies cannot be confused across peers or destinations.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::net::UdpSocket as TokioUdpSocket;
 use tokio::time::timeout;
