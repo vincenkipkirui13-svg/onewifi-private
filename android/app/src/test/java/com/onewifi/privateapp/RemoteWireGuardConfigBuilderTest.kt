@@ -28,7 +28,7 @@ class RemoteWireGuardConfigBuilderTest {
         assertTrue(userspaceConfig.contains("public_key="))
         assertTrue(userspaceConfig.contains("endpoint=192.0.2.10:51820"))
         assertTrue(userspaceConfig.contains("allowed_ip=0.0.0.0/0"))
-        assertTrue(userspaceConfig.contains("allowed_ip=::/0"))
+        assertTrue(userspaceConfig.contains("allowed_ip=0:0:0:0:0:0:0:0/0"))
         assertTrue(userspaceConfig.contains("persistent_keepalive_interval=25"))
     }
 
