@@ -527,4 +527,67 @@ mod tests {
         ));
     }
 
+
+
+    #[tokio::test]
+    async fn only_authenticated_validated_peer_packets_reach_the_userspace_stack() {
+        use std::time::Duration;
+        use crate::flow_dispatch::FlowDispatcher;
+
+        let (stack, _runner, udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+            .stack_buffer_size(8)
+            .udp_buffer_size(8)
+            .enable_udp(true)
+            .enable_tcp(false)
+            .build()
+            .expect("build isolated UDP stack");
+        let (mut stack_sink, _stack_stream) = stack.split();
+        let (udp_read, _udp_write) = udp.expect("UDP interface").split();
+
+        let assigned_ip = Ipv4Addr::new(10, 77, 0, 2);
+        let destination_ip = Ipv4Addr::new(1, 1, 1, 1);
+        let packet = udp_ipv4_packet(
+            assigned_ip,
+            destination_ip,
+            41000,
+            53,
+            b"authenticated-ingress",
+        );
+
+        let mut dispatcher = FlowDispatcher::new();
+        assert!(dispatcher.register_peer("approved-phone", IpAddr::V4(assigned_ip)));
+
+        // Unknown identities are rejected before their bytes can enter smoltcp.
+        assert!(dispatcher
+            .register_ipv4_packet("unapproved-phone", &packet)
+            .is_err());
+        assert!(tokio::time::timeout(
+            Duration::from_millis(100),
+            udp_read.into_future(),
+        )
+        .await
+        .is_err(), "unauthorized packet must not reach the UDP stack");
+
+        // The same packet reaches the stack only after validation and peer binding.
+        let parsed = dispatcher
+            .register_ipv4_packet("approved-phone", &packet)
+            .expect("approved peer packet should pass ingress validation");
+        assert_eq!(parsed.flow.source_ip, IpAddr::V4(assigned_ip));
+        stack_sink
+            .send(packet)
+            .await
+            .expect("inject only the validated packet into smoltcp");
+
+        let (datagram, _udp_read) = tokio::time::timeout(
+            Duration::from_secs(2),
+            udp_read.into_future(),
+        )
+        .await
+        .expect("validated packet did not reach UDP stack");
+        let (payload, local, remote) = datagram.expect("valid UDP datagram");
+        assert_eq!(payload, b"authenticated-ingress");
+        assert_eq!(local, SocketAddr::new(IpAddr::V4(assigned_ip), 41000));
+        assert_eq!(remote, SocketAddr::new(IpAddr::V4(destination_ip), 53));
+    }
+
 }
