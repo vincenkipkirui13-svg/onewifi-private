@@ -96,6 +96,12 @@ impl FlowDispatcher {
             .then_some(owner)
     }
 
+    /// Remove a completed outbound flow and release its bounded registry slot.
+    /// The key must be the original outbound tuple, not its reversed reply tuple.
+    pub fn remove_flow(&mut self, flow: FlowKey) -> bool {
+        self.flows.remove(flow)
+    }
+
     pub fn revoke_peer(&mut self, peer_id: &str) -> usize {
         self.peers.retain(|(id, _)| id != peer_id);
         self.flows.revoke_peer(peer_id)
@@ -227,6 +233,27 @@ mod tests {
         assert_eq!(dispatcher.peer_for_reply(b_flow.reversed()), Some("peer-b"));
         assert_eq!(dispatcher.peer_count(), 1);
         assert_eq!(dispatcher.flow_count(), 1);
+    }
+
+    #[test]
+    fn completed_flow_cleanup_releases_slot_and_stops_reply_routing() {
+        let mut dispatcher = FlowDispatcher::new();
+        let peer_ip = ip(10, 77, 0, 2);
+        assert!(dispatcher.register_peer("peer-a", peer_ip));
+
+        let completed = flow(peer_ip, 43000);
+        assert!(dispatcher.register_outbound_flow("peer-a", completed));
+        assert_eq!(dispatcher.peer_for_reply(completed.reversed()), Some("peer-a"));
+        assert_eq!(dispatcher.flow_count(), 1);
+
+        assert!(dispatcher.remove_flow(completed));
+        assert!(!dispatcher.remove_flow(completed), "removing twice is harmless");
+        assert_eq!(dispatcher.peer_for_reply(completed.reversed()), None);
+        assert_eq!(dispatcher.flow_count(), 0);
+
+        let replacement = flow(peer_ip, 43001);
+        assert!(dispatcher.register_outbound_flow("peer-a", replacement));
+        assert_eq!(dispatcher.flow_count(), 1, "released capacity can be reused");
     }
 
     #[test]
