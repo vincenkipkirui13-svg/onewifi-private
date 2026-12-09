@@ -13,6 +13,7 @@ pub enum PacketError {
     InvalidHeaderLength,
     InvalidTotalLength,
     InvalidHeaderChecksum,
+    InvalidTransportChecksum,
     FragmentedPacket,
     UnsupportedProtocol,
     TruncatedTransportHeader,
@@ -93,6 +94,9 @@ pub fn parse_ipv4_tcp_udp(packet: &[u8]) -> Result<ParsedIpv4Packet, PacketError
 
     let source_ip = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let destination_ip = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if !transport_checksum_valid(&packet[12..16], &packet[16..20], packet[9], transport) {
+        return Err(PacketError::InvalidTransportChecksum);
+    }
     let payload_offset = header_len + transport_header_len;
     Ok(ParsedIpv4Packet {
         flow: FlowKey {
@@ -111,13 +115,35 @@ pub fn parse_ipv4_tcp_udp(packet: &[u8]) -> Result<ParsedIpv4Packet, PacketError
 }
 
 fn checksum_valid(header: &[u8]) -> bool {
+    checksum_sum(header) == 0xffff
+}
+
+fn checksum_sum(bytes: &[u8]) -> u32 {
     let mut sum = 0u32;
-    for chunk in header.chunks_exact(2) {
+    for chunk in bytes.chunks_exact(2) {
         sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
     }
-    if header.len() % 2 != 0 {
-        sum += u32::from(header[header.len() - 1]) << 8;
+    if bytes.len() % 2 != 0 {
+        sum += u32::from(bytes[bytes.len() - 1]) << 8;
     }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum
+}
+
+/// Validate TCP/UDP checksums using the IPv4 pseudo-header. A zero UDP
+/// checksum is legal in IPv4 and is therefore accepted.
+fn transport_checksum_valid(source: &[u8], destination: &[u8], protocol: u8, transport: &[u8]) -> bool {
+    if protocol == 17 && transport[6] == 0 && transport[7] == 0 {
+        return true;
+    }
+    let mut sum = 0u32;
+    sum += checksum_sum(source);
+    sum += checksum_sum(destination);
+    sum += u32::from(protocol);
+    sum += transport.len() as u32;
+    sum += checksum_sum(transport);
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
@@ -141,6 +167,7 @@ mod tests {
         packet[20..].copy_from_slice(transport);
         let checksum = header_checksum(&packet[..20]);
         packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+        set_transport_checksum(&mut packet);
         packet
     }
 
@@ -153,6 +180,35 @@ mod tests {
             sum = (sum & 0xffff) + (sum >> 16);
         }
         !(sum as u16)
+    }
+
+    fn set_transport_checksum(packet: &mut [u8]) {
+        let protocol = packet[9];
+        let offset = if protocol == 6 { 16 } else { 6 };
+        packet[20 + offset..22 + offset].fill(0);
+        let mut pseudo = Vec::new();
+        pseudo.extend_from_slice(&packet[12..20]);
+        pseudo.push(0);
+        pseudo.push(protocol);
+        pseudo.extend_from_slice(&((packet.len() - 20) as u16).to_be_bytes());
+        pseudo.extend_from_slice(&packet[20..]);
+        let mut sum = 0u32;
+        for chunk in pseudo.chunks(2) {
+            let word = if chunk.len() == 2 {
+                u16::from_be_bytes([chunk[0], chunk[1]])
+            } else {
+                u16::from(chunk[0]) << 8
+            };
+            sum += u32::from(word);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let mut checksum = !(sum as u16);
+        if protocol == 17 && checksum == 0 {
+            checksum = 0xffff;
+        }
+        packet[20 + offset..22 + offset].copy_from_slice(&checksum.to_be_bytes());
     }
 
     fn recompute_ipv4_checksum(packet: &mut [u8]) {
@@ -198,6 +254,22 @@ mod tests {
         assert_eq!(parsed.flow.source_port, 42000);
         assert_eq!(parsed.flow.destination_port, 443);
         assert_eq!(&packet[parsed.payload_offset..parsed.packet_len], b"xyz");
+    }
+
+    #[test]
+    fn rejects_invalid_tcp_and_udp_transport_checksums() {
+        let mut bad_tcp = tcp_packet();
+        bad_tcp[36] ^= 0x80;
+        assert_eq!(parse_ipv4_tcp_udp(&bad_tcp), Err(PacketError::InvalidTransportChecksum));
+
+        let mut bad_udp = udp_packet();
+        bad_udp[26] ^= 0x80;
+        assert_eq!(parse_ipv4_tcp_udp(&bad_udp), Err(PacketError::InvalidTransportChecksum));
+
+        // IPv4 permits a zero UDP checksum; it must remain accepted.
+        let mut zero_checksum_udp = udp_packet();
+        zero_checksum_udp[26..28].fill(0);
+        assert!(parse_ipv4_tcp_udp(&zero_checksum_udp).is_ok());
     }
 
     #[test]
