@@ -74,6 +74,9 @@ jobs:
       - name: Assemble debug APK
         run: gradle -p android :app:assembleDebug
 
+      - name: Test Android remote WireGuard configuration builder
+        run: gradle -p android :app:testDebugUnitTest
+
       - name: Verify WireGuard VPN service and arm64 engine are packaged
         shell: bash
         run: |
