@@ -14,7 +14,8 @@ pub enum StackIngressError<E> {
 }
 
 /// Validate peer ownership and packet structure before admitting the original
-/// packet bytes to the stack sink. A rejected packet is never sent to the sink.
+/// packet bytes to the stack sink. If the sink rejects the packet, roll back
+/// the flow registration so a failed admission cannot leave a stale reply route.
 pub async fn dispatch_authenticated_ipv4_packet<S>(
     dispatcher: &mut FlowDispatcher,
     authenticated_peer_id: &str,
@@ -28,10 +29,14 @@ where
         .register_ipv4_packet(authenticated_peer_id, &packet)
         .map_err(StackIngressError::Rejected)?;
 
-    stack_sink
-        .send(packet)
-        .await
-        .map_err(StackIngressError::Stack)?;
+    if let Err(error) = stack_sink.send(packet).await {
+        // register_ipv4_packet only succeeds for a newly admitted tuple, so
+        // removing it here cannot delete a pre-existing flow belonging to
+        // another packet or peer. The mutable dispatcher borrow also prevents
+        // concurrent flow changes during this transaction.
+        dispatcher.remove_flow(parsed.flow);
+        return Err(StackIngressError::Stack(error));
+    }
 
     Ok(parsed)
 }
@@ -41,7 +46,6 @@ mod tests {
     use super::*;
     use crate::flow_dispatch::IngressDispatchError;
     use futures::sink;
-    use std::convert::Infallible;
     use std::net::{IpAddr, Ipv4Addr};
 
     fn packet(source: [u8; 4]) -> Vec<u8> {
@@ -96,6 +100,35 @@ mod tests {
             result,
             Err(StackIngressError::Rejected(IngressDispatchError::UnauthorizedPeer))
         );
-        assert_eq!(dispatcher.flow_count(), 1, "rejected packet must not register a flow");
+        assert_eq!(dispatcher.flow_count(), 1, "rejected peer must not register a flow");
+    }
+
+    #[tokio::test]
+    async fn failed_stack_admission_rolls_back_new_flow_registration() {
+        let assigned = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 2));
+        let mut dispatcher = FlowDispatcher::new();
+        assert!(dispatcher.register_peer("approved-phone", assigned));
+
+        let mut failing_sink = sink::unfold((), |_state, _packet: Vec<u8>| async {
+            Err::<(), &'static str>("stack unavailable")
+        });
+
+        let result = dispatch_authenticated_ipv4_packet(
+            &mut dispatcher,
+            "approved-phone",
+            packet([10, 77, 0, 2]),
+            &mut failing_sink,
+        )
+        .await;
+
+        assert_eq!(
+            result,
+            Err(StackIngressError::Stack("stack unavailable"))
+        );
+        assert_eq!(
+            dispatcher.flow_count(),
+            0,
+            "failed stack admission must not leave a stale flow or reply route"
+        );
     }
 }
