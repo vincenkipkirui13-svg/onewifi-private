@@ -13,6 +13,7 @@ pub enum PacketError {
     InvalidHeaderLength,
     InvalidTotalLength,
     InvalidHeaderChecksum,
+    UnsupportedIpv4Options,
     InvalidTransportChecksum,
     ReservedFragmentFlag,
     FragmentedPacket,
@@ -53,6 +54,11 @@ pub fn parse_ipv4_tcp_udp(packet: &[u8]) -> Result<ParsedIpv4Packet, PacketError
     }
     if !checksum_valid(&packet[..header_len]) {
         return Err(PacketError::InvalidHeaderChecksum);
+    }
+    // Options are not interpreted by this gateway spike. Reject them rather
+    // than silently accepting source-route or other unhandled option behavior.
+    if header_len != 20 {
+        return Err(PacketError::UnsupportedIpv4Options);
     }
 
     // The high bit is reserved and must be zero. DF (0x4000) is permitted.
@@ -217,8 +223,9 @@ mod tests {
     }
 
     fn recompute_ipv4_checksum(packet: &mut [u8]) {
+        let header_len = usize::from(packet[0] & 0x0f) * 4;
         packet[10..12].fill(0);
-        let checksum = header_checksum(&packet[..20]);
+        let checksum = header_checksum(&packet[..header_len]);
         packet[10..12].copy_from_slice(&checksum.to_be_bytes());
     }
 
@@ -287,6 +294,24 @@ mod tests {
         bad_length[2..4].copy_from_slice(&19u16.to_be_bytes());
         recompute_ipv4_checksum(&mut bad_length);
         assert_eq!(parse_ipv4_tcp_udp(&bad_length), Err(PacketError::InvalidTotalLength));
+    }
+
+    #[test]
+    fn rejects_ipv4_options_until_they_are_explicitly_supported() {
+        let original = udp_packet();
+        let mut with_options = vec![0u8; original.len() + 4];
+        with_options[..20].copy_from_slice(&original[..20]);
+        with_options[0] = 0x46; // IPv4 header with four option bytes.
+        let total_len = with_options.len() as u16;
+        with_options[2..4].copy_from_slice(&total_len.to_be_bytes());
+        with_options[20..24].copy_from_slice(&[1, 1, 1, 1]); // NOP options.
+        with_options[24..].copy_from_slice(&original[20..]);
+        recompute_ipv4_checksum(&mut with_options);
+
+        assert_eq!(
+            parse_ipv4_tcp_udp(&with_options),
+            Err(PacketError::UnsupportedIpv4Options)
+        );
     }
 
     #[test]
