@@ -28,7 +28,7 @@ internal class RemoteWireGuardTunnelController private constructor(
         Thread(runnable, "onewifi-wireguard-control").apply { isDaemon = true }
     }
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val tunnel = RemoteTunnel()
+    private val tunnel = RemoteWireGuardTunnel()
 
     fun state(): Tunnel.State = tunnel.state()
 
@@ -93,22 +93,6 @@ internal class RemoteWireGuardTunnelController private constructor(
         }
     }
 
-    private class RemoteTunnel : Tunnel {
-        private val currentState = AtomicReference(Tunnel.State.DOWN)
-
-        override fun getName(): String = TUNNEL_NAME
-
-        override fun onStateChange(newState: Tunnel.State) {
-            currentState.set(newState)
-        }
-
-        fun state(): Tunnel.State = currentState.get()
-
-        companion object {
-            private const val TUNNEL_NAME = "onewifi-remote"
-        }
-    }
-
     companion object {
         @Volatile
         private var instance: RemoteWireGuardTunnelController? = null
@@ -127,3 +111,16 @@ internal data class TunnelOperationResult(
     val state: Tunnel.State,
     val message: String
 )
+
+/** Stable WireGuard tunnel identity with thread-safe state notifications. */
+internal class RemoteWireGuardTunnel : Tunnel {
+    private val currentState = AtomicReference(Tunnel.State.DOWN)
+
+    override fun getName(): String = "onewifi-remote"
+
+    override fun onStateChange(newState: Tunnel.State) {
+        currentState.set(newState)
+    }
+
+    fun state(): Tunnel.State = currentState.get()
+}
