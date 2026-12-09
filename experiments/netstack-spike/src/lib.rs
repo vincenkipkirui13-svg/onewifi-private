@@ -2,6 +2,7 @@
 //! This crate is not linked into the Android app or production gateway.
 
 pub mod flow_dispatch;
+pub mod ipv4_ingress;
 pub mod flow_registry;
 pub mod tcp_admission;
 
