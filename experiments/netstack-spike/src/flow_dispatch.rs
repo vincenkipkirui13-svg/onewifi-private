@@ -5,8 +5,17 @@
 use std::net::IpAddr;
 
 use crate::flow_registry::{FlowKey, FlowRegistry, MAX_FLOW_PEER_ID_BYTES};
+use crate::ipv4_ingress::{parse_ipv4_tcp_udp, PacketError, ParsedIpv4Packet};
 
 pub const MAX_AUTHENTICATED_PEERS: usize = 8;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IngressDispatchError {
+    InvalidPacket(PacketError),
+    UnauthorizedPeer,
+    SourceAddressMismatch,
+    FlowRejected,
+}
 
 #[derive(Debug, Default)]
 pub struct FlowDispatcher {
@@ -56,6 +65,29 @@ impl FlowDispatcher {
         self.flows.register(flow, authenticated_peer_id)
     }
 
+    /// Validate a complete IPv4 TCP/UDP packet, bind it to the authenticated
+    /// peer identity, and register its flow only after all checks succeed.
+    /// The peer identity must come from the already-authenticated tunnel layer.
+    pub fn register_ipv4_packet(
+        &mut self,
+        authenticated_peer_id: &str,
+        packet: &[u8],
+    ) -> Result<ParsedIpv4Packet, IngressDispatchError> {
+        let parsed = parse_ipv4_tcp_udp(packet)
+            .map_err(IngressDispatchError::InvalidPacket)?;
+        let assigned_ip = self.peers.iter()
+            .find(|(id, _)| id == authenticated_peer_id)
+            .map(|(_, ip)| *ip)
+            .ok_or(IngressDispatchError::UnauthorizedPeer)?;
+        if parsed.flow.source_ip != assigned_ip {
+            return Err(IngressDispatchError::SourceAddressMismatch);
+        }
+        if !self.flows.register(parsed.flow, authenticated_peer_id) {
+            return Err(IngressDispatchError::FlowRejected);
+        }
+        Ok(parsed)
+    }
+
     /// Resolve a reverse tuple only while its owning peer remains registered.
     pub fn peer_for_reply(&self, reply: FlowKey) -> Option<&str> {
         let owner = self.flows.owner_for_reply(reply)?;
@@ -96,6 +128,61 @@ mod tests {
             destination_ip: ip(1, 1, 1, 1),
             destination_port: 443,
         }
+    }
+
+    fn valid_udp_packet(source: [u8; 4], destination: [u8; 4]) -> Vec<u8> {
+        let mut packet = vec![0u8; 31];
+        packet[0] = 0x45;
+        let total_len = packet.len() as u16;
+        packet[2..4].copy_from_slice(&total_len.to_be_bytes());
+        packet[8] = 64;
+        packet[9] = 17;
+        packet[12..16].copy_from_slice(&source);
+        packet[16..20].copy_from_slice(&destination);
+        packet[20..22].copy_from_slice(&41000u16.to_be_bytes());
+        packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        packet[24..26].copy_from_slice(&11u16.to_be_bytes());
+        packet[28..].copy_from_slice(b"abc");
+        let mut sum = 0u32;
+        for chunk in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([chunk[0], chunk[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        packet
+    }
+
+    #[test]
+    fn packet_ingress_validates_then_dispatches_only_to_authenticated_owner() {
+        let mut dispatcher = FlowDispatcher::new();
+        let assigned = ip(10, 77, 0, 2);
+        assert!(dispatcher.register_peer("peer-a", assigned));
+
+        let packet = valid_udp_packet([10, 77, 0, 2], [1, 1, 1, 1]);
+        let parsed = dispatcher.register_ipv4_packet("peer-a", &packet).unwrap();
+        assert_eq!(parsed.flow.source_port, 41000);
+        assert_eq!(dispatcher.flow_count(), 1);
+
+        assert_eq!(
+            dispatcher.register_ipv4_packet("unknown-peer", &packet),
+            Err(IngressDispatchError::UnauthorizedPeer)
+        );
+
+        let spoofed = valid_udp_packet([10, 77, 0, 99], [1, 1, 1, 1]);
+        assert_eq!(
+            dispatcher.register_ipv4_packet("peer-a", &spoofed),
+            Err(IngressDispatchError::SourceAddressMismatch)
+        );
+
+        let mut corrupted = packet.clone();
+        corrupted[10] ^= 0xff;
+        assert_eq!(
+            dispatcher.register_ipv4_packet("peer-a", &corrupted),
+            Err(IngressDispatchError::InvalidPacket(PacketError::InvalidHeaderChecksum))
+        );
+        assert_eq!(dispatcher.flow_count(), 1, "rejected packets must not consume flow slots");
     }
 
     #[test]
