@@ -164,9 +164,9 @@ mod tests {
         let packet = udp_ipv4_packet(peer, server, 41000, 53, request);
 
         stack_sink.send(packet).await.expect("inject outbound IP packet");
-        let (datagram, _udp_read) = tokio::time::timeout(
+        let datagram = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            udp_read.into_future(),
+            udp_read.next(),
         )
         .await
         .expect("UDP extraction timed out");
@@ -542,7 +542,7 @@ mod tests {
             .build()
             .expect("build isolated UDP stack");
         let (mut stack_sink, _stack_stream) = stack.split();
-        let (udp_read, _udp_write) = udp.expect("UDP interface").split();
+        let (mut udp_read, _udp_write) = udp.expect("UDP interface").split();
 
         let assigned_ip = Ipv4Addr::new(10, 77, 0, 2);
         let destination_ip = Ipv4Addr::new(1, 1, 1, 1);
@@ -584,7 +584,7 @@ mod tests {
         )
         .await
         .expect("validated packet did not reach UDP stack");
-        let (payload, local, remote) = datagram.expect("valid UDP datagram");
+        let (payload, local, remote) = datagram.expect("valid UDP datagram").expect("UDP stream item");
         assert_eq!(payload, b"authenticated-ingress");
         assert_eq!(local, SocketAddr::new(IpAddr::V4(assigned_ip), 41000));
         assert_eq!(remote, SocketAddr::new(IpAddr::V4(destination_ip), 53));
