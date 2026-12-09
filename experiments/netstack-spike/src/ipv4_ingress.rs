@@ -155,6 +155,12 @@ mod tests {
         !(sum as u16)
     }
 
+    fn recompute_ipv4_checksum(packet: &mut [u8]) {
+        packet[10..12].fill(0);
+        let checksum = header_checksum(&packet[..20]);
+        packet[10..12].copy_from_slice(&checksum.to_be_bytes());
+    }
+
     fn udp_packet() -> Vec<u8> {
         let mut udp = vec![0u8; 11];
         udp[0..2].copy_from_slice(&41000u16.to_be_bytes());
@@ -202,8 +208,7 @@ mod tests {
         assert_eq!(parse_ipv4_tcp_udp(&bad_checksum), Err(PacketError::InvalidHeaderChecksum));
         let mut bad_length = udp_packet();
         bad_length[2..4].copy_from_slice(&19u16.to_be_bytes());
-        let checksum = header_checksum(&bad_length[..20]);
-        bad_length[10..12].copy_from_slice(&checksum.to_be_bytes());
+        recompute_ipv4_checksum(&mut bad_length);
         assert_eq!(parse_ipv4_tcp_udp(&bad_length), Err(PacketError::InvalidTotalLength));
     }
 
@@ -211,8 +216,7 @@ mod tests {
     fn rejects_fragments_and_unsupported_protocols() {
         let mut fragment = udp_packet();
         fragment[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
-        let checksum = header_checksum(&fragment[..20]);
-        fragment[10..12].copy_from_slice(&checksum.to_be_bytes());
+        recompute_ipv4_checksum(&mut fragment);
         assert_eq!(parse_ipv4_tcp_udp(&fragment), Err(PacketError::FragmentedPacket));
 
         let unsupported = ipv4_packet(1, &[0; 8]);
@@ -223,14 +227,12 @@ mod tests {
     fn rejects_malformed_tcp_and_udp_lengths() {
         let mut bad_tcp = tcp_packet();
         bad_tcp[32] = 4 << 4; // TCP data offset below minimum.
-        let checksum = header_checksum(&bad_tcp[..20]);
-        bad_tcp[10..12].copy_from_slice(&checksum.to_be_bytes());
+        recompute_ipv4_checksum(&mut bad_tcp);
         assert_eq!(parse_ipv4_tcp_udp(&bad_tcp), Err(PacketError::InvalidTcpHeaderLength));
 
         let mut bad_udp = udp_packet();
         bad_udp[24..26].copy_from_slice(&10u16.to_be_bytes());
-        let checksum = header_checksum(&bad_udp[..20]);
-        bad_udp[10..12].copy_from_slice(&checksum.to_be_bytes());
+        recompute_ipv4_checksum(&mut bad_udp);
         assert_eq!(parse_ipv4_tcp_udp(&bad_udp), Err(PacketError::InvalidUdpLength));
     }
 }
