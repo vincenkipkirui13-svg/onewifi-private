@@ -563,7 +563,7 @@ mod tests {
             .is_err());
         assert!(tokio::time::timeout(
             Duration::from_millis(100),
-            udp_read.into_future(),
+            udp_read.next(),
         )
         .await
         .is_err(), "unauthorized packet must not reach the UDP stack");
@@ -578,7 +578,7 @@ mod tests {
             .await
             .expect("inject only the validated packet into smoltcp");
 
-        let (datagram, _udp_read) = tokio::time::timeout(
+        let datagram = tokio::time::timeout(
             Duration::from_secs(2),
             udp_read.into_future(),
         )
