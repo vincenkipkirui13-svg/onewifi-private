@@ -6,6 +6,7 @@ pub mod stack_ingress;
 pub mod ipv4_ingress;
 pub mod flow_registry;
 pub mod tcp_admission;
+pub mod udp_egress;
 
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
     let (_stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
