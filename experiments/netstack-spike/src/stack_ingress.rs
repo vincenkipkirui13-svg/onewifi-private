@@ -109,9 +109,9 @@ mod tests {
         let mut dispatcher = FlowDispatcher::new();
         assert!(dispatcher.register_peer("approved-phone", assigned));
 
-        let mut failing_sink = sink::unfold((), |_state, _packet: Vec<u8>| async {
+        let mut failing_sink = Box::pin(sink::unfold((), |_state, _packet: Vec<u8>| async {
             Err::<(), &'static str>("stack unavailable")
-        });
+        }));
 
         let result = dispatch_authenticated_ipv4_packet(
             &mut dispatcher,
