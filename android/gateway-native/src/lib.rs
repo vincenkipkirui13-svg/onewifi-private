@@ -176,7 +176,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (mut config, shutdown_rx, status, egress_broker) = {
+    let (mut config, shutdown_rx, status) = {
         let mut state = match instance.lock() {
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
@@ -194,7 +194,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         if state.stop_requested {
             if let Some(sender) = state.shutdown.take() { let _ = sender.send(()); }
         }
-        (config, shutdown_rx, status, Arc::clone(&state.egress_broker))
+        (config, shutdown_rx, status)
     };
 
     let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
@@ -321,7 +321,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeNex
     let Some(request) = request else { return null_mut(); };
     let destination_ip = request.destination.ip().to_string();
     let json = format!(
-        "{{\\"requestId\\":{},\\"peerPublicKey\\":\\"{}\\",\\"flowId\\":{},\\"destinationIp\\":\\"{}\\",\\"destinationPort\\":{},\\"networkGeneration\\":{},\\"deadlineUnixMs\\":{}}}",
+        "{{\"requestId\":{},\"peerPublicKey\":\"{}\",\"flowId\":{},\"destinationIp\":\"{}\",\"destinationPort\":{},\"networkGeneration\":{},\"deadlineUnixMs\":{}}}",
         request.request_id,
         request.peer_public_key,
         request.flow_id,
