@@ -19,6 +19,7 @@ pub mod udp_probe;
 pub mod udp_listener;
 pub mod udp_egress_broker;
 pub mod tcp_egress;
+pub mod peer_task_handles;
 
 #[cfg(test)]
 mod isolation_tests;
