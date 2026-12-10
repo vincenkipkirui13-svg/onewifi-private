@@ -19,10 +19,10 @@ pub const MAX_PENDING_UDP_EGRESS: usize = 16;
 pub const MAX_PENDING_PER_PEER: usize = 4;
 pub const UDP_EGRESS_DEADLINE: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EgressProtocol { Udp, Tcp }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UdpEgressRequest {
     pub protocol: EgressProtocol,
     pub request_id: u64,
