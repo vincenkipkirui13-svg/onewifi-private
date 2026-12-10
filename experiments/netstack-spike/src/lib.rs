@@ -256,21 +256,18 @@ mod tests {
         assert_eq!(local, peer_socket);
         assert_eq!(remote, logical_server);
 
-        egress.send_to(&payload, upstream_address).await
-            .expect("send extracted payload through bound egress socket");
-        let mut response_buffer = [0u8; 256];
-        let (response_length, response_source) = tokio::time::timeout(
+        let response = crate::udp_egress::exchange_udp_datagram(
+            &egress,
+            upstream_address,
+            &payload,
             Duration::from_secs(2),
-            egress.recv_from(&mut response_buffer),
-        ).await.expect("upstream UDP response timed out").unwrap();
-        assert_eq!(response_source, upstream_address);
+        )
+        .await
+        .expect("bounded egress helper should return only the matching upstream reply");
         upstream_task.await.unwrap();
 
-        udp_write.send((
-            response_buffer[..response_length].to_vec(),
-            remote,
-            local,
-        )).await.expect("inject upstream response for the owning peer");
+        udp_write.send((response, remote, local)).await
+            .expect("inject upstream response for the owning peer");
 
         let reply_packet = tokio::time::timeout(
             Duration::from_secs(2),
@@ -494,16 +491,17 @@ mod tests {
         assert_eq!(local, peer);
         assert_eq!(remote, resolver);
 
-        egress.send_to(&payload, dns_address).await
-            .expect("send DNS query through independent egress socket");
-        let mut response_buffer = [0u8; 512];
-        let (response_length, source) = tokio::time::timeout(
-            Duration::from_secs(2), egress.recv_from(&mut response_buffer),
-        ).await.expect("DNS response timed out").unwrap();
-        assert_eq!(source, dns_address);
+        let response = crate::udp_egress::exchange_udp_datagram(
+            &egress,
+            dns_address,
+            &payload,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("bounded egress helper should return the DNS reply from the configured resolver");
         dns_task.await.expect("DNS fixture task");
 
-        let response = &response_buffer[..response_length];
+        let response = response.as_slice();
         assert_eq!(&response[0..2], &[0x12, 0x34], "response transaction ID");
         assert_eq!(&response[2..4], &[0x81, 0x80], "successful DNS response flags");
         assert_eq!(&response[6..8], &[0, 1], "one DNS answer");
