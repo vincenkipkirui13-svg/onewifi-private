@@ -106,6 +106,11 @@ impl UdpEgressBroker {
         {
             let mut pending = self.pending.lock()
                 .map_err(|_| io::Error::new(io::ErrorKind::Other, "UDP broker unavailable."))?;
+            // Re-check while holding the pending lock so a concurrent network
+            // switch cannot insert an already-stale request after invalidation.
+            if network_generation != self.network_generation.load(Ordering::Acquire) {
+                return Err(io::Error::new(io::ErrorKind::NetworkDown, "Home Wi-Fi generation changed."));
+            }
             pending.retain(|_, entry| entry.deadline > Instant::now());
             let peer_count = pending.values()
                 .filter(|entry| entry.peer_public_key == peer_public_key).count();
