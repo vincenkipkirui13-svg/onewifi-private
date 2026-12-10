@@ -216,7 +216,8 @@ async fn run_udp_listener_inner(
     }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut udp_egress_tasks: JoinSet<Option<Vec<u8>>> = JoinSet::new();
-    let mut tcp_egress_tasks: JoinSet<io::Result<()>> = JoinSet::new();
+    let mut tcp_egress_tasks: JoinSet<(String, io::Result<()>)> = JoinSet::new();
+    let mut tcp_peer_task_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -239,8 +240,16 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = tcp_egress_tasks.join_next(), if !tcp_egress_tasks.is_empty() => {
-                if let Some(Ok(Err(error))) = completed {
-                    tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
+                if let Some(Ok((peer_public_key, result))) = completed {
+                    if let Some(count) = tcp_peer_task_counts.get_mut(&peer_public_key) {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            tcp_peer_task_counts.remove(&peer_public_key);
+                        }
+                    }
+                    if let Err(error) = result {
+                        tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
+                    }
                 }
             }
             accepted = tcp_listener.next() => {
@@ -257,17 +266,23 @@ async fn run_udp_listener_inner(
                                     source.port(),
                                     destination.port(),
                                 );
-                                if flow_is_owned {
+                                let peer_task_count = tcp_peer_task_counts.get(&peer_public_key).copied().unwrap_or(0);
+                                if flow_is_owned && peer_task_count < 4 {
                                     if let Some(broker) = egress_broker.as_ref() {
                                         let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                         if flow_id != 0 {
-                                            tcp_egress_tasks.spawn(perform_tcp_egress(
-                                                Arc::clone(broker),
-                                                peer_public_key,
-                                                flow_id,
-                                                SocketAddr::V4(destination),
-                                                client,
-                                            ));
+                                            let task_peer = peer_public_key.clone();
+                                            tcp_peer_task_counts.insert(peer_public_key.clone(), peer_task_count + 1);
+                                            tcp_egress_tasks.spawn(async move {
+                                                let result = perform_tcp_egress(
+                                                    Arc::clone(broker),
+                                                    peer_public_key,
+                                                    flow_id,
+                                                    SocketAddr::V4(destination),
+                                                    client,
+                                                ).await;
+                                                (task_peer, result)
+                                            });
                                         }
                                     }
                                 }
