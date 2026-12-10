@@ -130,7 +130,16 @@ impl UdpEgressBroker {
     /// Non-blocking JNI poll. Returns None when there is no pending request.
     pub fn poll_request(&self) -> Option<UdpEgressRequest> {
         let receiver = self.request_rx.lock().ok()?;
-        receiver.try_recv().ok()
+        loop {
+            let request = receiver.try_recv().ok()?;
+            let pending = self.pending.lock().ok()?;
+            let is_current = pending.get(&request.request_id).is_some_and(|entry| {
+                entry.network_generation == self.network_generation.load(Ordering::Acquire)
+                    && entry.deadline > Instant::now()
+            });
+            drop(pending);
+            if is_current { return Some(request); }
+        }
     }
 
     /// Adopt a Kotlin-created descriptor only when its request and generation
@@ -177,7 +186,7 @@ impl UdpEgressBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::IntoRawFd;
 
     #[tokio::test]
     async fn accepts_one_socket_for_the_matching_request_and_generation() {
@@ -194,9 +203,8 @@ mod tests {
         assert_eq!(request.destination, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
 
         let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
-        broker.submit_socket_fd(request.request_id, 7, reader.as_raw_fd()).unwrap();
-        // The test keeps the original descriptor alive; duplicate it before
-        // submitting because production Kotlin submits a detached duplicate.
+        let duplicate = reader.try_clone().unwrap();
+        broker.submit_socket_fd(request.request_id, 7, duplicate.into_raw_fd()).unwrap();
         // The accepted OwnedFd is dropped with the task result below.
         let result = waiting.await.unwrap();
         assert!(result.is_ok());
@@ -214,7 +222,9 @@ mod tests {
         tokio::task::yield_now().await;
         let request = broker.poll_request().unwrap();
         broker.set_network_generation(3);
-        assert!(broker.submit_socket_fd(request.request_id, 2, -1).is_err());
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let duplicate = reader.try_clone().unwrap();
+        assert!(broker.submit_socket_fd(request.request_id, 2, duplicate.into_raw_fd()).is_err());
         broker.revoke_peer("peer-B");
         assert!(waiting.await.unwrap().is_err());
         assert_eq!(broker.pending_count(), 0);
