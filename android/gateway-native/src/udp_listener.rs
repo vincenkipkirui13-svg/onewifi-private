@@ -42,7 +42,8 @@ async fn perform_udp_egress(
     payload: Vec<u8>,
 ) -> Option<Vec<u8>> {
     let destination = SocketAddr::V4(SocketAddrV4::new(remote, remote_port));
-    let fd = broker.request_socket(peer_public_key, flow_id, destination, 1).await.ok()?;
+    let generation = broker.current_network_generation();
+    let fd = broker.request_socket(peer_public_key, flow_id, destination, generation).await.ok()?;
     let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd.into_raw_fd()) };
     std_socket.set_nonblocking(true).ok()?;
     let egress = UdpSocket::from_std(std_socket).ok()?;
@@ -66,7 +67,8 @@ async fn perform_tcp_egress(
     destination: SocketAddr,
     client: netstack_smoltcp::TcpStream,
 ) -> io::Result<()> {
-    let fd = broker.request_tcp_socket(peer_public_key, flow_id, destination, 1).await?;
+    let generation = broker.current_network_generation();
+    let fd = broker.request_tcp_socket(peer_public_key, flow_id, destination, generation).await?;
     let upstream = unsafe { StdTcpStream::from_raw_fd(fd.into_raw_fd()) };
     upstream.set_nonblocking(true)?;
     let upstream = TokioTcpStream::from_std(upstream)?;
