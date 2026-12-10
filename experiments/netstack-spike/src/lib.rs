@@ -266,7 +266,7 @@ mod tests {
         .expect("bounded egress helper should return only the matching upstream reply");
         upstream_task.await.unwrap();
 
-        udp_write.send((response, remote, local)).await
+        udp_write.send((response.clone(), remote, local)).await
             .expect("inject upstream response for the owning peer");
 
         let reply_packet = tokio::time::timeout(
@@ -285,7 +285,7 @@ mod tests {
         };
         assert_eq!(udp_header.source_port, 53);
         assert_eq!(udp_header.destination_port, 41000);
-        assert!(matches!(parsed.payload, etherparse::PayloadSlice::Udp(body) if body == &response_buffer[..response_length]));
+        assert!(matches!(parsed.payload, etherparse::PayloadSlice::Udp(body) if body == response.as_slice()));
     }
 
 
