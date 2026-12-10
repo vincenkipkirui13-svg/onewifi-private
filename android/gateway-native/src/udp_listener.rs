@@ -162,7 +162,8 @@ pub async fn run_udp_listener_on_socket(
     probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, None).await
+    let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx).await
 }
 
 /// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
@@ -173,8 +174,9 @@ pub async fn run_udp_listener_on_socket_with_egress(
     probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
     broker: Arc<UdpEgressBroker>,
+    peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> io::Result<()> {
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker)).await
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations).await
 }
 
 async fn run_udp_listener_inner(
@@ -184,6 +186,7 @@ async fn run_udp_listener_inner(
     mut probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
     egress_broker: Option<Arc<UdpEgressBroker>>,
+    mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) -> io::Result<()> {
     // The authenticated WireGuard ingress now feeds a bounded userspace
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
@@ -217,8 +220,10 @@ async fn run_udp_listener_inner(
         socket.send_to(&registration, config.verifier_endpoint).await?;
     }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
-    let mut udp_egress_tasks: JoinSet<Option<Vec<u8>>> = JoinSet::new();
+    let mut udp_egress_tasks: JoinSet<(String, Option<Vec<u8>>)> = JoinSet::new();
     let mut tcp_egress_tasks: JoinSet<(String, io::Result<()>)> = JoinSet::new();
+    let mut udp_peer_tasks: std::collections::HashMap<String, Vec<tokio::task::AbortHandle>> = std::collections::HashMap::new();
+    let mut tcp_peer_tasks: std::collections::HashMap<String, Vec<tokio::task::AbortHandle>> = std::collections::HashMap::new();
     let mut tcp_peer_task_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -232,12 +237,37 @@ async fn run_udp_listener_inner(
                 status.store(3, Ordering::Release);
                 return Ok(());
             }
+            revoked = peer_revocations.recv(), if !peer_revocations.is_closed() => {
+                if let Some(peer_public_key) = revoked {
+                    if let Some(broker) = egress_broker.as_ref() {
+                        broker.revoke_peer(&peer_public_key);
+                    }
+                    registry.remove_peer(&peer_public_key);
+                    if let Some(tasks) = udp_peer_tasks.remove(&peer_public_key) {
+                        for task in tasks { task.abort(); }
+                    }
+                    if let Some(tasks) = tcp_peer_tasks.remove(&peer_public_key) {
+                        for task in tasks { task.abort(); }
+                    }
+                    tcp_peer_task_counts.remove(&peer_public_key);
+                    tracing::info!("A family peer was revoked; its active egress tasks were terminated.");
+                }
+            }
             completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
-                if let Some(Ok(Some(response_packet))) = completed {
-                    if let Ok((endpoint, encrypted)) =
-                        registry.encapsulate_return_packet(&response_packet)
-                    {
-                        socket.send_to(&encrypted, endpoint).await?;
+                if let Some(Ok((peer_public_key, response))) = completed {
+                    let remove_udp_entry = if let Some(tasks) = udp_peer_tasks.get_mut(&peer_public_key) {
+                        tasks.retain(|task| !task.is_finished());
+                        tasks.is_empty()
+                    } else { false };
+                    if remove_udp_entry { udp_peer_tasks.remove(&peer_public_key); }
+                    if let Some(response_packet) = response {
+                        if registry.contains_peer(&peer_public_key) {
+                            if let Ok((endpoint, encrypted)) =
+                                registry.encapsulate_return_packet(&response_packet)
+                            {
+                                socket.send_to(&encrypted, endpoint).await?;
+                            }
+                        }
                     }
                 }
             }
@@ -249,6 +279,11 @@ async fn run_udp_listener_inner(
                             tcp_peer_task_counts.remove(&peer_public_key);
                         }
                     }
+                    let remove_tcp_entry = if let Some(tasks) = tcp_peer_tasks.get_mut(&peer_public_key) {
+                        tasks.retain(|task| !task.is_finished());
+                        tasks.is_empty()
+                    } else { false };
+                    if remove_tcp_entry { tcp_peer_tasks.remove(&peer_public_key); }
                     if let Err(error) = result {
                         tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
                     }
@@ -276,9 +311,10 @@ async fn run_udp_listener_inner(
                                         let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                         if flow_id != 0 {
                                             let task_peer = peer_public_key.clone();
+                                            let map_peer = peer_public_key.clone();
                                             let broker = Arc::clone(broker);
                                             tcp_peer_task_counts.insert(peer_public_key.clone(), peer_task_count + 1);
-                                            tcp_egress_tasks.spawn(async move {
+                                            let abort_handle = tcp_egress_tasks.spawn(async move {
                                                 let result = perform_tcp_egress(
                                                     broker,
                                                     peer_public_key,
@@ -288,6 +324,7 @@ async fn run_udp_listener_inner(
                                                 ).await;
                                                 (task_peer, result)
                                             });
+                                            tcp_peer_tasks.entry(map_peer).or_default().push(abort_handle);
                                         }
                                     }
                                 }
@@ -351,12 +388,19 @@ async fn run_udp_listener_inner(
                                         parse_unfragmented_udp(&packet)
                                     {
                                         if payload.len() <= MAX_UDP_PAYLOAD {
+                                            let payload = payload.to_vec();
                                             let broker = Arc::clone(broker);
                                             let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
-                                            udp_egress_tasks.spawn(perform_udp_egress(
-                                                broker, peer_public_key, flow_id, remote, remote_port,
-                                                local, local_port, payload.to_vec(),
-                                            ));
+                                            let task_peer = peer_public_key.clone();
+                                            let map_peer = peer_public_key.clone();
+                                            let abort_handle = udp_egress_tasks.spawn(async move {
+                                                let result = perform_udp_egress(
+                                                    broker, peer_public_key, flow_id, remote, remote_port,
+                                                    local, local_port, payload,
+                                                ).await;
+                                                (task_peer, result)
+                                            });
+                                            udp_peer_tasks.entry(map_peer).or_default().push(abort_handle);
                                         }
                                     }
                                 }

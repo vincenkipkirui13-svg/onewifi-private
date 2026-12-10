@@ -77,6 +77,14 @@ internal object NativeGatewayBridge {
         check(error == null) { error ?: "Native gateway rejected the UDP socket." }
     }
 
+    fun revokePeer(handle: Long, peerPublicKey: String) {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        require(peerPublicKey.isNotBlank() && peerPublicKey.length <= 128) { "Peer public key is invalid." }
+        val error = nativeRevokePeer(handle, peerPublicKey)
+        check(error == null) { error ?: "Native gateway could not revoke this peer." }
+    }
+
     fun updateNetworkGeneration(handle: Long, networkGeneration: Long) {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
@@ -109,6 +117,7 @@ internal object NativeGatewayBridge {
     private external fun nativeNextEgressRequest(handle: Long): String?
     private external fun nativeSubmitEgressSocket(handle: Long, requestId: Long, networkGeneration: Long, socketFileDescriptor: Int): String?
     private external fun nativeUpdateNetworkGeneration(handle: Long, networkGeneration: Long): String?
+    private external fun nativeRevokePeer(handle: Long, peerPublicKey: String): String?
     private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)
