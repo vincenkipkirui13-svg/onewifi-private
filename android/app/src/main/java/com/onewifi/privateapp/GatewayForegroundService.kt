@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -160,7 +161,7 @@ internal class GatewayForegroundService : Service() {
             val socketFd = pendingSocketFd
             pendingSocketFd = -1
             val failure = NativeGatewayBridge.run(handle, socketFd)
-            egressSocketJob?.cancel()
+            egressSocketJob?.cancelAndJoin()
             egressSocketJob = null
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
@@ -170,7 +171,9 @@ internal class GatewayForegroundService : Service() {
             lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
-            egressSocketJob?.cancel()
+            runBlocking {
+                egressSocketJob?.cancelAndJoin()
+            }
             egressSocketJob = null
             leaseJob?.cancel()
             leaseJob = null
