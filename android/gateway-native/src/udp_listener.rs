@@ -74,7 +74,7 @@ async fn perform_tcp_egress(
         client,
         upstream,
         crate::tcp_egress::TcpEgressLimits::default(),
-    ).await.map(|_| ()).map_err(|error| {
+    ).await.map(|_| ()).map_err(|_error| {
         io::Error::new(io::ErrorKind::Other, "TCP egress bridge failed.")
     })
 }
@@ -274,10 +274,11 @@ async fn run_udp_listener_inner(
                                         let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                         if flow_id != 0 {
                                             let task_peer = peer_public_key.clone();
+                                            let broker = Arc::clone(broker);
                                             tcp_peer_task_counts.insert(peer_public_key.clone(), peer_task_count + 1);
                                             tcp_egress_tasks.spawn(async move {
                                                 let result = perform_tcp_egress(
-                                                    Arc::clone(broker),
+                                                    broker,
                                                     peer_public_key,
                                                     flow_id,
                                                     SocketAddr::V4(destination),
