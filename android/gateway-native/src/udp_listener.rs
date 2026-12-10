@@ -5,12 +5,12 @@
 //! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream};
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::time::Duration;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
-use tokio::net::UdpSocket;
+use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 use tokio::time::timeout;
 use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_UDP_EGRESS};
 use tokio::sync::oneshot;
@@ -25,6 +25,8 @@ use zeroize::Zeroize;
 const MAX_DATAGRAM_SIZE: usize = 65_535;
 
 const MAX_UDP_PAYLOAD: usize = 1232;
+const MAX_PENDING_TCP_EGRESS: usize = 16;
+static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
@@ -54,6 +56,27 @@ async fn perform_udp_egress(
     build_udp_reply(
         remote, local, remote_port, local_port, &response_payload[..response_len],
     )
+}
+
+
+async fn perform_tcp_egress(
+    broker: Arc<UdpEgressBroker>,
+    peer_public_key: String,
+    flow_id: u64,
+    destination: SocketAddr,
+    client: netstack_smoltcp::TcpStream,
+) -> io::Result<()> {
+    let fd = broker.request_tcp_socket(peer_public_key, flow_id, destination, 1).await?;
+    let upstream = unsafe { StdTcpStream::from_raw_fd(fd.into_raw_fd()) };
+    upstream.set_nonblocking(true)?;
+    let upstream = TokioTcpStream::from_std(upstream)?;
+    crate::tcp_egress::bridge_tcp_streams(
+        client,
+        upstream,
+        crate::tcp_egress::TcpEgressLimits::default(),
+    ).await.map(|_| ()).map_err(|error| {
+        io::Error::new(io::ErrorKind::Other, format!("TCP egress bridge failed: {error:?}"))
+    })
 }
 
 fn parse_unfragmented_udp(
@@ -164,7 +187,7 @@ async fn run_udp_listener_inner(
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
     // that require an upstream socket remain unserved until Wi-Fi-bound socket
     // integration is complete.
-    let (stack, runner, _udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+    let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(64)
         .udp_buffer_size(8)
         .tcp_buffer_size(8)
@@ -179,6 +202,10 @@ async fn run_udp_listener_inner(
         io::ErrorKind::Other,
         "The gateway packet stack did not provide its TCP runner.",
     ))?;
+    let mut tcp_listener = tcp_listener.ok_or_else(|| io::Error::new(
+        io::ErrorKind::Other,
+        "The gateway packet stack did not provide its TCP listener.",
+    ))?;
     let runner_task = tokio::spawn(runner);
     let (mut stack_sink, mut stack_stream) = stack.split();
 
@@ -189,6 +216,7 @@ async fn run_udp_listener_inner(
     }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
     let mut udp_egress_tasks: JoinSet<Option<Vec<u8>>> = JoinSet::new();
+    let mut tcp_egress_tasks: JoinSet<io::Result<()>> = JoinSet::new();
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -196,6 +224,8 @@ async fn run_udp_listener_inner(
         tokio::select! {
             _ = &mut shutdown => {
                 runner_task.abort();
+                udp_egress_tasks.abort_all();
+                tcp_egress_tasks.abort_all();
                 status.store(3, Ordering::Release);
                 return Ok(());
             }
@@ -205,6 +235,44 @@ async fn run_udp_listener_inner(
                         registry.encapsulate_return_packet(&response_packet)
                     {
                         socket.send_to(&encrypted, endpoint).await?;
+                    }
+                }
+            }
+            completed = tcp_egress_tasks.join_next(), if !tcp_egress_tasks.is_empty() => {
+                if let Some(Ok(Err(error))) = completed {
+                    tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
+                }
+            }
+            accepted = tcp_listener.next() => {
+                if let Some((client, source, destination)) = accepted {
+                    if tcp_egress_tasks.len() < MAX_PENDING_TCP_EGRESS {
+                        if let (SocketAddr::V4(source), SocketAddr::V4(destination)) = (source, destination) {
+                            let source_ip = *source.ip();
+                            let destination_ip = *destination.ip();
+                            if let Some(peer_public_key) = registry.peer_for_assigned_ip(source_ip).map(str::to_owned) {
+                                let flow_is_owned = registry.owns_tcp_flow(
+                                    &peer_public_key,
+                                    source_ip,
+                                    destination_ip,
+                                    source.port(),
+                                    destination.port(),
+                                );
+                                if flow_is_owned {
+                                    if let Some(broker) = egress_broker.as_ref() {
+                                        let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
+                                        if flow_id != 0 {
+                                            tcp_egress_tasks.spawn(perform_tcp_egress(
+                                                Arc::clone(broker),
+                                                peer_public_key,
+                                                flow_id,
+                                                SocketAddr::V4(destination),
+                                                client,
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
