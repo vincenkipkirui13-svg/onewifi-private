@@ -20,7 +20,11 @@ pub const MAX_PENDING_PER_PEER: usize = 4;
 pub const UDP_EGRESS_DEADLINE: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressProtocol { Udp, Tcp }
+
 pub struct UdpEgressRequest {
+    pub protocol: EgressProtocol,
     pub request_id: u64,
     pub peer_public_key: String,
     pub flow_id: u64,
@@ -65,11 +69,22 @@ impl UdpEgressBroker {
     }
 
     pub async fn request_socket(
-        &self,
-        peer_public_key: String,
-        flow_id: u64,
-        destination: SocketAddr,
+        &self, peer_public_key: String, flow_id: u64, destination: SocketAddr,
         network_generation: u64,
+    ) -> io::Result<OwnedFd> {
+        self.request_socket_for(EgressProtocol::Udp, peer_public_key, flow_id, destination, network_generation).await
+    }
+
+    pub async fn request_tcp_socket(
+        &self, peer_public_key: String, flow_id: u64, destination: SocketAddr,
+        network_generation: u64,
+    ) -> io::Result<OwnedFd> {
+        self.request_socket_for(EgressProtocol::Tcp, peer_public_key, flow_id, destination, network_generation).await
+    }
+
+    async fn request_socket_for(
+        &self, protocol: EgressProtocol, peer_public_key: String, flow_id: u64,
+        destination: SocketAddr, network_generation: u64,
     ) -> io::Result<OwnedFd> {
         if peer_public_key.is_empty() || peer_public_key.len() > 128 || flow_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP flow owner."));
@@ -105,6 +120,7 @@ impl UdpEgressBroker {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_millis().saturating_add(UDP_EGRESS_DEADLINE.as_millis()) as u64;
         let request = UdpEgressRequest {
+            protocol,
             request_id,
             peer_public_key,
             flow_id,
