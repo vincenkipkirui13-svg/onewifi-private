@@ -268,4 +268,27 @@ mod tests {
         for task in tasks { assert!(task.await.unwrap().is_err()); }
         assert_eq!(broker.pending_count(), 0);
     }
+    #[tokio::test]
+    async fn tcp_requests_are_tagged_and_use_the_same_bounded_handoff() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(11));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "peer-T".into(), 91, "203.0.113.10:443".parse().unwrap(), 11
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP request should be available");
+        assert_eq!(request.protocol, EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "peer-T");
+        assert_eq!(request.destination, "203.0.113.10:443".parse::<SocketAddr>().unwrap());
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let duplicate = reader.try_clone().unwrap();
+        broker.submit_socket_fd(request.request_id, 11, duplicate.into_raw_fd()).unwrap();
+        assert!(waiting.await.unwrap().is_ok());
+    }
+
 }
