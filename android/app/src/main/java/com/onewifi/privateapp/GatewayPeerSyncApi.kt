@@ -47,7 +47,7 @@ class GatewayPeerSyncApi {
                 )
             }
 
-            parseGatewayPeerQueue(responseText)
+            parseQueueResponse(responseText)
         } finally {
             connection.disconnect()
         }
