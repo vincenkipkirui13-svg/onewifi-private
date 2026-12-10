@@ -75,7 +75,7 @@ async fn perform_tcp_egress(
         upstream,
         crate::tcp_egress::TcpEgressLimits::default(),
     ).await.map(|_| ()).map_err(|error| {
-        io::Error::new(io::ErrorKind::Other, format!("TCP egress bridge failed: {error:?}"))
+        io::Error::new(io::ErrorKind::Other, "TCP egress bridge failed.")
     })
 }
 
@@ -253,8 +253,10 @@ async fn run_udp_listener_inner(
                 }
             }
             accepted = tcp_listener.next() => {
-                if let Some((client, source, destination)) = accepted {
-                    if tcp_egress_tasks.len() < MAX_PENDING_TCP_EGRESS {
+                let Some((client, source, destination)) = accepted else {
+                    return Err(io::Error::new(io::ErrorKind::BrokenPipe, "The gateway TCP listener closed."));
+                };
+                if tcp_egress_tasks.len() < MAX_PENDING_TCP_EGRESS {
                         if let (SocketAddr::V4(source), SocketAddr::V4(destination)) = (source, destination) {
                             let source_ip = *source.ip();
                             let destination_ip = *destination.ip();
@@ -289,7 +291,6 @@ async fn run_udp_listener_inner(
                             }
                         }
                     }
-                }
             }
             outbound = stack_stream.next() => {
                 match outbound {
