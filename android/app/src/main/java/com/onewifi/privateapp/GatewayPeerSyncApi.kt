@@ -78,7 +78,28 @@ class GatewayPeerSyncApi {
                     )
                 }
             }
-            GatewayPeerQueue(peers = peers, vpnReady = false, rejectedCount = rejectedCount)
+            val revokedArray = response.optJSONArray("revokedPeers") ?: JSONArray()
+            val revokedPeers = buildList {
+                for (index in 0 until revokedArray.length()) {
+                    val item = revokedArray.optJSONObject(index) ?: continue
+                    val assignmentId = item.optString("assignment_id")
+                    val deviceId = item.optString("device_id")
+                    val publicKey = item.optString("public_key")
+                    val validIds = assignmentId.matches(Regex("^[0-9a-fA-F-]{36}$")) &&
+                        deviceId.matches(Regex("^[0-9a-fA-F-]{36}$"))
+                    if (!validIds || !isCanonicalWireGuardPublicKey(publicKey)) {
+                        rejectedCount += 1
+                        continue
+                    }
+                    add(GatewayRevokedPeer(assignmentId, deviceId, publicKey))
+                }
+            }
+            GatewayPeerQueue(
+                peers = peers,
+                revokedPeers = revokedPeers,
+                vpnReady = false,
+                rejectedCount = rejectedCount
+            )
         } finally {
             connection.disconnect()
         }
@@ -104,6 +125,7 @@ class GatewayPeerSyncApi {
 
 data class GatewayPeerQueue(
     val peers: List<GatewayPendingPeer>,
+    val revokedPeers: List<GatewayRevokedPeer> = emptyList(),
     val vpnReady: Boolean,
     val rejectedCount: Int
 )
@@ -114,4 +136,11 @@ data class GatewayPendingPeer(
     val deviceName: String,
     val publicKey: String,
     val assignedAddress: String
+)
+
+
+data class GatewayRevokedPeer(
+    val assignmentId: String,
+    val deviceId: String,
+    val publicKey: String
 )

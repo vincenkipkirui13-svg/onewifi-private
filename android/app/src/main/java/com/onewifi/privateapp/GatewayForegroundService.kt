@@ -100,6 +100,7 @@ internal class GatewayForegroundService : Service() {
         var pendingSocketFd = -1
         var networkMonitor: HomeGatewayNetworkMonitor? = null
         var egressSocketJob: Job? = null
+        var peerRevocationJob: Job? = null
         val networkGeneration = AtomicLong(1L)
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
@@ -165,6 +166,7 @@ internal class GatewayForegroundService : Service() {
             // UDP flows begin requesting sockets. Each returned descriptor is
             // transferred once; rejected descriptors are closed here.
             egressSocketJob = startEgressSocketWorker(handle, networkGeneration)
+            peerRevocationJob = startPeerRevocationWorker(handle, credential)
 
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
@@ -172,8 +174,10 @@ internal class GatewayForegroundService : Service() {
             val failure = NativeGatewayBridge.run(handle, socketFd)
             runBlocking {
                 egressSocketJob?.cancelAndJoin()
+                peerRevocationJob?.cancelAndJoin()
             }
             egressSocketJob = null
+            peerRevocationJob = null
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
                 android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")
@@ -184,8 +188,10 @@ internal class GatewayForegroundService : Service() {
         } finally {
             runBlocking {
                 egressSocketJob?.cancelAndJoin()
+                peerRevocationJob?.cancelAndJoin()
             }
             egressSocketJob = null
+            peerRevocationJob = null
             leaseJob?.cancel()
             leaseJob = null
             networkMonitor?.close()
@@ -265,6 +271,36 @@ internal class GatewayForegroundService : Service() {
                         }
                     }
                 }
+            }
+        }
+
+    /**
+     * Reconciles owner-side device revocations while the native peer listener is
+     * active. Each assignment is attempted once per service run; failures are
+     * retried on the next poll. The native operation is idempotent.
+     */
+    private fun startPeerRevocationWorker(handle: Long, credential: String): Job =
+        serviceScope.launch(Dispatchers.IO) {
+            val processedAssignments = mutableSetOf<String>()
+            val api = GatewayPeerSyncApi()
+            while (isActive && !stopping.get()) {
+                try {
+                    val queue = api.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                    for (revokedPeer in queue.revokedPeers) {
+                        if (!isActive || stopping.get()) break
+                        if (!processedAssignments.add(revokedPeer.assignmentId)) continue
+                        try {
+                            NativeGatewayBridge.revokePeer(handle, revokedPeer.publicKey)
+                            android.util.Log.i(TAG, "A revoked family peer was removed from the active gateway.")
+                        } catch (error: Exception) {
+                            processedAssignments.remove(revokedPeer.assignmentId)
+                            android.util.Log.w(TAG, "Could not apply a peer revocation yet; it will be retried.", error)
+                        }
+                    }
+                } catch (error: Exception) {
+                    android.util.Log.w(TAG, "Peer revocation reconciliation is temporarily unavailable.", error)
+                }
+                delay(PEER_REVOCATION_POLL_INTERVAL_MS)
             }
         }
 
@@ -379,6 +415,7 @@ internal class GatewayForegroundService : Service() {
         // a successful renewal so a stale bridge cannot outlive its lease.
         private const val MAX_HEARTBEAT_GAP_MS = 60_000L
         private const val EGRESS_POLL_INTERVAL_MS = 75L
+        private const val PEER_REVOCATION_POLL_INTERVAL_MS = 10_000L
 
         @Volatile private var pendingConfig: String? = null
 
