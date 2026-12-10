@@ -323,4 +323,97 @@ mod tests {
         assert!(waiting.await.unwrap().is_ok());
     }
 
+    #[tokio::test]
+    async fn revoking_one_peer_cancels_pending_tcp_but_preserves_other_peer() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(9));
+
+        let revoked_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "revoked-peer".into(),
+                    101,
+                    "203.0.113.31:443".parse().unwrap(),
+                    9,
+                ).await
+            })
+        };
+        let unaffected_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "unaffected-peer".into(),
+                    202,
+                    "203.0.113.32:443".parse().unwrap(),
+                    9,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let mut seen_revoked = false;
+        let mut unaffected_request = None;
+        for _ in 0..2 {
+            let request = broker.poll_request().expect("both TCP requests should be queued");
+            match request.peer_public_key.as_str() {
+                "revoked-peer" => {
+                    assert_eq!(request.protocol, EgressProtocol::Tcp);
+                    seen_revoked = true;
+                }
+                "unaffected-peer" => {
+                    assert_eq!(request.protocol, EgressProtocol::Tcp);
+                    unaffected_request = Some(request);
+                }
+                other => panic!("unexpected peer request: {other}"),
+            }
+        }
+        assert!(seen_revoked);
+        let unaffected_request = unaffected_request.expect("unaffected peer request should exist");
+
+        broker.revoke_peer("revoked-peer");
+
+        assert!(revoked_waiter.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 1);
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let duplicate = reader.try_clone().unwrap();
+        broker.submit_socket_fd(
+            unaffected_request.request_id,
+            9,
+            duplicate.into_raw_fd(),
+        ).expect("revoking another peer must not cancel this request");
+
+        assert!(unaffected_waiter.await.unwrap().is_ok());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoking_peer_rejects_late_tcp_socket_submission() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(12));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "revoked-tcp-peer".into(),
+                    303,
+                    "203.0.113.33:443".parse().unwrap(),
+                    12,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP request should be available");
+        broker.revoke_peer("revoked-tcp-peer");
+        assert!(waiting.await.unwrap().is_err());
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let duplicate = reader.try_clone().unwrap();
+        let raw = duplicate.into_raw_fd();
+        assert!(broker.submit_socket_fd(request.request_id, 12, raw).is_err());
+        // A rejected descriptor remains owned by the JNI caller.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        assert_eq!(broker.pending_count(), 0);
+    }
+
 }
