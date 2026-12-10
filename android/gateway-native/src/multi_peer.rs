@@ -139,6 +139,17 @@ impl MultiPeerSessionRegistry {
         self.peers.contains_key(peer_public_key_base64)
     }
 
+    /// Resolve an authenticated virtual source address to its registered peer.
+    /// Callers must only use this for packets already decapsulated by BoringTun.
+    pub fn peer_for_assigned_ip(&self, address: Ipv4Addr) -> Option<&str> {
+        self.ip_owners.get(&address).map(String::as_str)
+    }
+
+    /// Check whether a peer still owns the supplied virtual source address.
+    pub fn owns_assigned_ip(&self, peer_public_key_base64: &str, address: Ipv4Addr) -> bool {
+        self.ip_owners.get(&address).is_some_and(|owner| owner == peer_public_key_base64)
+    }
+
     pub fn peer_owns_address(&self, peer_public_key_base64: &str, address: &str) -> bool {
         let Ok(ip) = address.parse::<Ipv4Addr>() else {
             return false;
