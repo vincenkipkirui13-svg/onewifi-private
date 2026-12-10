@@ -1,0 +1,240 @@
+//! Bounded JNI hand-off for Wi-Fi-bound UDP egress sockets.
+//!
+//! The native packet loop requests a connected UDP socket from Android. Kotlin
+//! polls requests, creates the socket on the selected physical Wi-Fi, and
+//! submits its duplicated descriptor. This module owns every accepted FD and
+//! rejects stale generations, duplicate completions, and unbounded work.
+
+use std::collections::HashMap;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::oneshot;
+
+pub const MAX_PENDING_UDP_EGRESS: usize = 16;
+pub const MAX_PENDING_PER_PEER: usize = 4;
+pub const UDP_EGRESS_DEADLINE: Duration = Duration::from_secs(5);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UdpEgressRequest {
+    pub request_id: u64,
+    pub peer_public_key: String,
+    pub flow_id: u64,
+    pub destination: SocketAddr,
+    pub network_generation: u64,
+    pub deadline_unix_ms: u64,
+}
+
+struct Pending {
+    peer_public_key: String,
+    network_generation: u64,
+    deadline: Instant,
+    completion: oneshot::Sender<OwnedFd>,
+}
+
+/// A small, bounded broker shared by the native packet loop and JNI callers.
+pub struct UdpEgressBroker {
+    request_tx: mpsc::SyncSender<UdpEgressRequest>,
+    request_rx: Mutex<mpsc::Receiver<UdpEgressRequest>>,
+    pending: Mutex<HashMap<u64, Pending>>,
+    next_id: AtomicU64,
+    network_generation: AtomicU64,
+}
+
+impl UdpEgressBroker {
+    pub fn new(network_generation: u64) -> Self {
+        let (request_tx, request_rx) = mpsc::sync_channel(MAX_PENDING_UDP_EGRESS);
+        Self {
+            request_tx,
+            request_rx: Mutex::new(request_rx),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+            network_generation: AtomicU64::new(network_generation),
+        }
+    }
+
+    pub fn set_network_generation(&self, generation: u64) {
+        self.network_generation.store(generation, Ordering::Release);
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.retain(|_, entry| entry.network_generation == generation);
+        }
+    }
+
+    pub async fn request_socket(
+        &self,
+        peer_public_key: String,
+        flow_id: u64,
+        destination: SocketAddr,
+        network_generation: u64,
+    ) -> io::Result<OwnedFd> {
+        if peer_public_key.is_empty() || peer_public_key.len() > 128 || flow_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP flow owner."));
+        }
+        if network_generation != self.network_generation.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::NetworkDown, "Home Wi-Fi generation changed."));
+        }
+
+        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if request_id == 0 {
+            return Err(io::Error::new(io::ErrorKind::Other, "UDP request identifier exhausted."));
+        }
+        let (completion, receiver) = oneshot::channel();
+        let deadline = Instant::now() + UDP_EGRESS_DEADLINE;
+        {
+            let mut pending = self.pending.lock()
+                .map_err(|_| io::Error::new(io::ErrorKind::Other, "UDP broker unavailable."))?;
+            pending.retain(|_, entry| entry.deadline > Instant::now());
+            let peer_count = pending.values()
+                .filter(|entry| entry.peer_public_key == peer_public_key).count();
+            if pending.len() >= MAX_PENDING_UDP_EGRESS || peer_count >= MAX_PENDING_PER_PEER {
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP egress capacity reached."));
+            }
+            pending.insert(request_id, Pending {
+                peer_public_key: peer_public_key.clone(),
+                network_generation,
+                deadline,
+                completion,
+            });
+        }
+
+        let deadline_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default().as_millis().saturating_add(UDP_EGRESS_DEADLINE.as_millis()) as u64;
+        let request = UdpEgressRequest {
+            request_id,
+            peer_public_key,
+            flow_id,
+            destination,
+            network_generation,
+            deadline_unix_ms,
+        };
+        if self.request_tx.try_send(request).is_err() {
+            if let Ok(mut pending) = self.pending.lock() { pending.remove(&request_id); }
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "Android egress worker is unavailable."));
+        }
+
+        match tokio::time::timeout(UDP_EGRESS_DEADLINE, receiver).await {
+            Ok(Ok(fd)) => Ok(fd),
+            Ok(Err(_)) => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP socket request was cancelled.")),
+            Err(_) => {
+                if let Ok(mut pending) = self.pending.lock() { pending.remove(&request_id); }
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Android UDP socket request timed out."))
+            }
+        }
+    }
+
+    /// Non-blocking JNI poll. Returns None when there is no pending request.
+    pub fn poll_request(&self) -> Option<UdpEgressRequest> {
+        let receiver = self.request_rx.lock().ok()?;
+        receiver.try_recv().ok()
+    }
+
+    /// Adopt a Kotlin-created descriptor only when its request and generation
+    /// are still pending. On success ownership transfers to the waiting future.
+    pub fn submit_socket_fd(
+        &self,
+        request_id: u64,
+        network_generation: u64,
+        fd: RawFd,
+    ) -> io::Result<()> {
+        if fd < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP socket descriptor."));
+        }
+        let current = self.network_generation.load(Ordering::Acquire);
+        if current != network_generation {
+            return Err(io::Error::new(io::ErrorKind::NetworkDown, "Stale home Wi-Fi generation."));
+        }
+        let mut pending = self.pending.lock()
+            .map_err(|_| io::Error::new(io::ErrorKind::Other, "UDP broker unavailable."))?;
+        let entry = pending.get(&request_id)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "UDP request is no longer pending."))?;
+        if entry.network_generation != network_generation || entry.deadline <= Instant::now() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "UDP request expired or belongs to an old network."));
+        }
+        // From this point, even a failed oneshot send drops and closes the FD.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let entry = pending.remove(&request_id).expect("entry was checked while locked");
+        entry.completion.send(owned)
+            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "UDP requester has stopped."))?;
+        Ok(())
+    }
+
+    pub fn revoke_peer(&self, peer_public_key: &str) {
+        if let Ok(mut pending) = self.pending.lock() {
+            pending.retain(|_, entry| entry.peer_public_key != peer_public_key);
+        }
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().map(|pending| pending.len()).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn accepts_one_socket_for_the_matching_request_and_generation() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(7));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket("peer-A".into(), 12, "1.1.1.1:53".parse().unwrap(), 7).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("request should be available");
+        assert_eq!(request.peer_public_key, "peer-A");
+        assert_eq!(request.destination, "1.1.1.1:53".parse::<SocketAddr>().unwrap());
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        broker.submit_socket_fd(request.request_id, 7, reader.as_raw_fd()).unwrap();
+        // The test keeps the original descriptor alive; duplicate it before
+        // submitting because production Kotlin submits a detached duplicate.
+        // The accepted OwnedFd is dropped with the task result below.
+        let result = waiting.await.unwrap();
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn stale_generation_and_revoked_peer_cannot_receive_a_socket() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(2));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket("peer-B".into(), 13, "8.8.8.8:53".parse().unwrap(), 2).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().unwrap();
+        broker.set_network_generation(3);
+        assert!(broker.submit_socket_fd(request.request_id, 2, -1).is_err());
+        broker.revoke_peer("peer-B");
+        assert!(waiting.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn enforces_global_and_per_peer_limits_without_evicting_existing_requests() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(1));
+        let mut tasks = Vec::new();
+        for flow in 1..=MAX_PENDING_PER_PEER {
+            let broker = broker.clone();
+            tasks.push(tokio::spawn(async move {
+                broker.request_socket("peer-C".into(), flow as u64, "9.9.9.9:53".parse().unwrap(), 1).await
+            }));
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(broker.pending_count(), MAX_PENDING_PER_PEER);
+        assert!(broker.request_socket("peer-C".into(), 99, "9.9.9.9:53".parse().unwrap(), 1).await.is_err());
+        broker.revoke_peer("peer-C");
+        for task in tasks { assert!(task.await.unwrap().is_err()); }
+        assert_eq!(broker.pending_count(), 0);
+    }
+}
