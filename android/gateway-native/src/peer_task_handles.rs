@@ -35,8 +35,11 @@ impl PeerTaskHandles {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::sync::oneshot;
     use tokio::task::JoinSet;
+    use std::time::Duration;
 
     #[tokio::test]
     async fn revoking_peer_aborts_only_its_active_tasks() {
@@ -51,8 +54,6 @@ mod tests {
         tasks.track("other-peer".into(), other);
 
         tasks.revoke("revoked-peer");
-        // Revocation removes the peer entry immediately; the JoinSet observes
-        // the aborted task asynchronously below.
         assert!(!tasks.prune_finished("revoked-peer"));
         assert!(!tasks.prune_finished("other-peer"));
         assert_eq!(join_set.len(), 2);
@@ -71,5 +72,29 @@ mod tests {
         assert!(saw_other);
         assert!(saw_revoked_abort);
         assert!(tasks.prune_finished("other-peer"));
+    }
+
+    #[tokio::test]
+    async fn revoking_peer_closes_its_established_tcp_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let task = tokio::spawn(async move {
+            // The egress task owns the established upstream socket for the
+            // lifetime of the bridged flow. Aborting it must drop this socket.
+            let _upstream = server;
+            std::future::pending::<()>().await;
+        });
+        let mut tasks = PeerTaskHandles::default();
+        tasks.track("revoked-family-peer".into(), task.abort_handle());
+
+        tasks.revoke("revoked-family-peer");
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut client = client;
+            client.read(&mut byte).await
+        }).await.expect("revocation should close the upstream TCP socket");
+        assert_eq!(read.unwrap(), 0, "revoked peer's established TCP connection must reach EOF");
     }
 }
