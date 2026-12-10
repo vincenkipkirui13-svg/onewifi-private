@@ -161,7 +161,9 @@ internal class GatewayForegroundService : Service() {
             val socketFd = pendingSocketFd
             pendingSocketFd = -1
             val failure = NativeGatewayBridge.run(handle, socketFd)
-            egressSocketJob?.cancelAndJoin()
+            runBlocking {
+                egressSocketJob?.cancelAndJoin()
+            }
             egressSocketJob = null
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
