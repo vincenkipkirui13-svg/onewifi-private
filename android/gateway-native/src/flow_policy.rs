@@ -145,6 +145,35 @@ impl FlowPolicy {
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
     }
+
+    /// Confirm that an accepted TCP stream matches a currently authorized
+    /// outbound five-tuple owned by the same authenticated peer.
+    pub fn owns_tcp_flow(
+        &mut self,
+        peer_id: &str,
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+        now: Instant,
+    ) -> bool {
+        self.expire(now);
+        let tuple = FlowTuple {
+            protocol: Protocol::Tcp,
+            source,
+            destination,
+            source_port,
+            destination_port,
+        };
+        self.flows.get_mut(&tuple).is_some_and(|record| {
+            if record.peer_id == peer_id {
+                record.last_seen = now;
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
