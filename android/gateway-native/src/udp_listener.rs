@@ -11,6 +11,7 @@ use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::UdpSocket;
 use tokio::sync::oneshot;
+use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
 
 use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
@@ -51,6 +52,28 @@ pub async fn run_udp_listener_on_socket(
     mut probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
+    // The authenticated WireGuard ingress now feeds a bounded userspace
+    // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
+    // that require an upstream socket remain unserved until Wi-Fi-bound socket
+    // integration is complete.
+    let (stack, runner, _udp, _tcp) = netstack_smoltcp::StackBuilder::default()
+        .stack_buffer_size(64)
+        .udp_buffer_size(8)
+        .tcp_buffer_size(8)
+        .tcp_recv_buffer_size(16 * 1024)
+        .tcp_send_buffer_size(16 * 1024)
+        .enable_udp(true)
+        .enable_tcp(true)
+        .enable_icmp(false)
+        .mtu(1280)
+        .build()?;
+    let runner = runner.ok_or_else(|| io::Error::new(
+        io::ErrorKind::Other,
+        "The gateway packet stack did not provide its TCP runner.",
+    ))?;
+    let runner_task = tokio::spawn(runner);
+    let (mut stack_sink, mut stack_stream) = stack.split();
+
     status.store(2, Ordering::Release);
     if let Some(config) = probe.as_ref() {
         let registration = registration_frame(config.challenge_id);
@@ -63,8 +86,27 @@ pub async fn run_udp_listener_on_socket(
     loop {
         tokio::select! {
             _ = &mut shutdown => {
+                runner_task.abort();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            outbound = stack_stream.next() => {
+                match outbound {
+                    Some(Ok(packet)) => {
+                        // Only an exact reverse flow can be encrypted back to
+                        // its authenticated owner. Unsolicited stack output is dropped.
+                        if let Ok((endpoint, encrypted)) =
+                            registry.encapsulate_return_packet(&packet)
+                        {
+                            socket.send_to(&encrypted, endpoint).await?;
+                        }
+                    }
+                    Some(Err(error)) => return Err(error),
+                    None => return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "The gateway packet stack output stream closed.",
+                    )),
+                }
             }
             received = socket.recv_from(&mut receive_buffer) => {
                 let (length, source) = received?;
@@ -94,10 +136,15 @@ pub async fn run_udp_listener_on_socket(
                             socket.send_to(&packet, endpoint).await?;
                         }
                     }
-                    // These are authenticated inner packets. They are intentionally
-                    // not forwarded until the home-Wi-Fi egress stage is complete.
-                    GatewayPacketResult::DecapsulatedIpv4 { .. }
-                    | GatewayPacketResult::DecapsulatedIpv6 { .. }
+                    GatewayPacketResult::DecapsulatedIpv4 { packet, .. } => {
+                        // BoringTun has authenticated the peer and the registry
+                        // has validated its assigned source address and flow tuple.
+                        // Inject only that validated IPv4 packet into the stack.
+                        stack_sink.send(packet).await?;
+                    }
+                    // IPv6 stays fail-closed until a complete IPv6 flow policy
+                    // and return path are implemented.
+                    GatewayPacketResult::DecapsulatedIpv6 { .. }
                     | GatewayPacketResult::Accepted
                     | GatewayPacketResult::Dropped => {}
                 }
@@ -221,6 +268,115 @@ mod tests {
         shutdown_tx.send(()).unwrap();
         assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
         assert_eq!(listener_status.load(Ordering::Acquire), 3, "listener must report stopped after clean shutdown");
+    }
+
+    fn tcp_syn_packet(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+        sequence: u32,
+    ) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4(
+            source.octets(), destination.octets(), 64,
+        ).tcp(source_port, destination_port, sequence, 4096).syn();
+        let mut packet = Vec::with_capacity(builder.size(0));
+        builder.write(&mut packet, &[]).expect("build TCP SYN packet");
+        packet
+    }
+
+    #[tokio::test]
+    async fn authenticated_tcp_syn_gets_a_wireguard_protected_stack_syn_ack() {
+        let (gateway_private, gateway_public) = keypair(91);
+        let (remote_private, remote_public) = keypair(92);
+        let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+        let reservation = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let listener = tokio::spawn(run_udp_listener(
+            address,
+            registry,
+            shutdown_rx,
+            None,
+            Arc::new(AtomicU8::new(0)),
+        ));
+
+        let remote_private_bytes: [u8; 32] =
+            STANDARD.decode(remote_private).unwrap().try_into().unwrap();
+        let gateway_public_bytes: [u8; 32] =
+            STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
+        let mut remote = Tunn::new(
+            StaticSecret::from(remote_private_bytes),
+            PublicKey::from(gateway_public_bytes),
+            None,
+            None,
+            19,
+            None,
+        ).unwrap();
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let mut initiation_buffer = [0u8; 256];
+        let initiation = match remote.format_handshake_initiation(&mut initiation_buffer, false) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected handshake initiation, got {other:?}"),
+        };
+        client.send_to(&initiation, address).await.unwrap();
+
+        let mut encrypted_buffer = [0u8; 512];
+        let (handshake_len, handshake_source) = timeout(
+            Duration::from_secs(3), client.recv_from(&mut encrypted_buffer),
+        ).await.expect("gateway handshake response timed out").unwrap();
+        assert_eq!(handshake_source, address);
+        let mut plaintext_buffer = [0u8; 65_535];
+        let _ = remote.decapsulate(
+            Some(handshake_source.ip()),
+            &encrypted_buffer[..handshake_len],
+            &mut plaintext_buffer,
+        );
+
+        let syn = tcp_syn_packet(
+            Ipv4Addr::new(10, 77, 0, 2),
+            Ipv4Addr::new(1, 1, 1, 1),
+            41000,
+            443,
+            1000,
+        );
+        let encrypted_syn = match remote.encapsulate(&syn, &mut encrypted_buffer) {
+            TunnResult::WriteToNetwork(packet) => packet.to_vec(),
+            other => panic!("Expected encrypted TCP SYN, got {other:?}"),
+        };
+        client.send_to(&encrypted_syn, address).await.unwrap();
+
+        let (reply_len, reply_source) = timeout(
+            Duration::from_secs(3), client.recv_from(&mut encrypted_buffer),
+        ).await.expect("userspace stack did not return a TCP SYN-ACK").unwrap();
+        assert_eq!(reply_source, address);
+        let result = remote.decapsulate(
+            Some(reply_source.ip()),
+            &encrypted_buffer[..reply_len],
+            &mut plaintext_buffer,
+        );
+        let reply = match result {
+            TunnResult::WriteToTunnelV4(packet, _) => packet,
+            other => panic!("Expected decrypted TCP SYN-ACK, got {other:?}"),
+        };
+        let parsed = etherparse::PacketHeaders::from_ip_slice(reply)
+            .expect("parse decrypted TCP SYN-ACK");
+        match parsed.transport.expect("TCP response header") {
+            etherparse::TransportHeader::Tcp(header) => {
+                assert_eq!(header.source_port, 443);
+                assert_eq!(header.destination_port, 41000);
+                assert!(header.syn && header.ack, "response must be SYN-ACK");
+            }
+            _ => panic!("expected TCP SYN-ACK"),
+        }
+
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
     }
 
     #[tokio::test]
