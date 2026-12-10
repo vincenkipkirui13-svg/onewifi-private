@@ -26,6 +26,7 @@ import java.net.InetAddress
 import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Explicitly started, process-local owner gateway runner.
@@ -99,6 +100,7 @@ internal class GatewayForegroundService : Service() {
         var pendingSocketFd = -1
         var networkMonitor: HomeGatewayNetworkMonitor? = null
         var egressSocketJob: Job? = null
+        val networkGeneration = AtomicLong(1L)
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
 
@@ -143,6 +145,13 @@ internal class GatewayForegroundService : Service() {
             networkMonitor = HomeGatewayNetworkMonitor(this, boundSocket.network) { reason ->
                 lastStatusMessage = reason
                 android.util.Log.w(TAG, reason)
+                // Invalidate every outstanding hand-off before stopping the listener.
+                val nextGeneration = networkGeneration.incrementAndGet()
+                try {
+                    NativeGatewayBridge.updateNetworkGeneration(handle, nextGeneration)
+                } catch (error: Exception) {
+                    android.util.Log.e(TAG, "Could not invalidate stale egress requests after home-network loss.", error)
+                }
                 try {
                     NativeGatewayBridge.stop(handle)
                 } catch (error: Exception) {
@@ -155,7 +164,7 @@ internal class GatewayForegroundService : Service() {
             // Polling is deliberately bounded and idle until native authenticated
             // UDP flows begin requesting sockets. Each returned descriptor is
             // transferred once; rejected descriptors are closed here.
-            egressSocketJob = startEgressSocketWorker(handle)
+            egressSocketJob = startEgressSocketWorker(handle, networkGeneration)
 
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
@@ -202,7 +211,7 @@ internal class GatewayForegroundService : Service() {
         }
     }
 
-    private fun startEgressSocketWorker(handle: Long): Job =
+    private fun startEgressSocketWorker(handle: Long, networkGeneration: AtomicLong): Job =
         serviceScope.launch(Dispatchers.IO) {
             val factory = HomeGatewayEgressSocketFactory(this@GatewayForegroundService)
             while (isActive && !stopping.get()) {
@@ -226,6 +235,9 @@ internal class GatewayForegroundService : Service() {
                     check(protocol == "udp" || protocol == "tcp") { "Unsupported egress transport." }
                     val requestId = request.getLong("requestId")
                     val generation = request.getLong("networkGeneration")
+                    check(generation == networkGeneration.get()) {
+                        "Egress request belongs to an obsolete home Wi-Fi generation."
+                    }
                     val destination = InetAddress.getByName(request.getString("destinationIp"))
                     val port = request.getInt("destinationPort")
                     check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
@@ -237,6 +249,9 @@ internal class GatewayForegroundService : Service() {
                         factory.createUdpSocket(destination, port)
                     }
                     detachedFd = bound.fileDescriptor
+                    check(generation == networkGeneration.get()) {
+                        "Home Wi-Fi changed while the egress socket was being created."
+                    }
                     NativeGatewayBridge.submitEgressSocket(handle, requestId, generation, detachedFd)
                     transferred = true
                 } catch (error: Exception) {
