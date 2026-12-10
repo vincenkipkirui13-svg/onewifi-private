@@ -388,17 +388,19 @@ async fn run_udp_listener_inner(
                                         parse_unfragmented_udp(&packet)
                                     {
                                         if payload.len() <= MAX_UDP_PAYLOAD {
+                                            let payload = payload.to_vec();
                                             let broker = Arc::clone(broker);
                                             let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                             let task_peer = peer_public_key.clone();
+                                            let map_peer = peer_public_key.clone();
                                             let abort_handle = udp_egress_tasks.spawn(async move {
                                                 let result = perform_udp_egress(
                                                     broker, peer_public_key, flow_id, remote, remote_port,
-                                                    local, local_port, payload.to_vec(),
+                                                    local, local_port, payload,
                                                 ).await;
                                                 (task_peer, result)
                                             });
-                                            udp_peer_tasks.entry(task_peer).or_default().push(abort_handle);
+                                            udp_peer_tasks.entry(map_peer).or_default().push(abort_handle);
                                         }
                                     }
                                 }
