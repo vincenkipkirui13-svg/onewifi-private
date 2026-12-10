@@ -374,6 +374,37 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSub
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRevokePeer(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    peer_public_key: JString,
+) -> jstring {
+    if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
+    let peer: String = match env.get_string(&peer_public_key) {
+        Ok(value) => value.into(),
+        Err(_) => return java_string(&mut env, "Peer public key is invalid."),
+    };
+    if peer.is_empty() || peer.len() > 128 {
+        return java_string(&mut env, "Peer public key is invalid.");
+    }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let state = match instance.lock() {
+        Ok(state) => state,
+        Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+    };
+    state.egress_broker.revoke_peer(&peer);
+    if let Some(sender) = state.peer_revoke_tx.as_ref() {
+        if sender.send(peer).is_err() {
+            return java_string(&mut env, "Gateway listener is not accepting peer revocations.");
+        }
+    } else {
+        return java_string(&mut env, "Gateway listener is not running.");
+    }
+    null_mut()
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeUpdateNetworkGeneration(
     mut env: JNIEnv,
     _this: JObject,
