@@ -61,6 +61,10 @@ impl UdpEgressBroker {
         }
     }
 
+    pub fn current_network_generation(&self) -> u64 {
+        self.network_generation.load(Ordering::Acquire)
+    }
+
     pub fn set_network_generation(&self, generation: u64) {
         self.network_generation.store(generation, Ordering::Release);
         if let Ok(mut pending) = self.pending.lock() {
