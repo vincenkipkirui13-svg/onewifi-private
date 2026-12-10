@@ -52,6 +52,49 @@ class GatewayPeerSyncApi {
             connection.disconnect()
         }
     }
+    internal fun parseQueueResponse(responseText: String): GatewayPeerQueue {
+        val response = try { JSONObject(responseText) } catch (_: Exception) { JSONObject() }
+        val array = response.optJSONArray("peers") ?: org.json.JSONArray()
+        var rejectedCount = 0
+        val peers = buildList {
+            for (index in 0 until array.length()) {
+                val item = array.optJSONObject(index) ?: continue
+                val assignmentId = item.optString("assignment_id")
+                val deviceId = item.optString("device_id")
+                val name = item.optString("device_name")
+                val publicKey = item.optString("public_key")
+                val address = item.optString("assigned_address")
+                val validId = assignmentId.matches(Regex("^[0-9a-fA-F-]{36}$")) &&
+                    deviceId.matches(Regex("^[0-9a-fA-F-]{36}$"))
+                val validName = name.isNotBlank() && name.length <= 64
+                val validKey = isCanonicalWireGuardPublicKey(publicKey)
+                val validAddress = isReservedPeerAddress(address)
+                if (!validId || !validName || !validKey || !validAddress) {
+                    rejectedCount += 1
+                    continue
+                }
+                add(GatewayPendingPeer(assignmentId, deviceId, name, publicKey, address))
+            }
+        }
+        val revokedArray = response.optJSONArray("revokedPeers") ?: org.json.JSONArray()
+        val revokedPeers = buildList {
+            for (index in 0 until revokedArray.length()) {
+                val item = revokedArray.optJSONObject(index) ?: continue
+                val assignmentId = item.optString("assignment_id")
+                val deviceId = item.optString("device_id")
+                val publicKey = item.optString("public_key")
+                val validIds = assignmentId.matches(Regex("^[0-9a-fA-F-]{36}$")) &&
+                    deviceId.matches(Regex("^[0-9a-fA-F-]{36}$"))
+                if (!validIds || !isCanonicalWireGuardPublicKey(publicKey)) {
+                    rejectedCount += 1
+                    continue
+                }
+                add(GatewayRevokedPeer(assignmentId, deviceId, publicKey))
+            }
+        }
+        return GatewayPeerQueue(peers, revokedPeers, vpnReady = false, rejectedCount = rejectedCount)
+    }
+
     private fun isCanonicalWireGuardPublicKey(value: String): Boolean {
         if (value.length != 44 || !value.endsWith("=")) return false
         val decoded = try { android.util.Base64.decode(value, android.util.Base64.DEFAULT) }
