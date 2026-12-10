@@ -220,8 +220,7 @@ mod tests {
         client.write_all(b"123456789").await.unwrap();
         client.shutdown().await.unwrap();
 
-        let mut received = [0u8; 16];
-        let _ = upstream.read(&mut received).await;
         assert_eq!(bridge.await.unwrap(), Err(TcpEgressError::ByteLimitExceeded));
+        drop((client, upstream));
     }
 }
