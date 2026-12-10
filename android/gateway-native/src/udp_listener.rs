@@ -5,11 +5,14 @@
 //! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::time::Duration;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::UdpSocket;
+use tokio::time::timeout;
+use crate::udp_egress_broker::UdpEgressBroker;
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
@@ -19,6 +22,59 @@ use crate::udp_probe::{has_probe_magic, parse_frame, registration_frame, respons
 use zeroize::Zeroize;
 
 const MAX_DATAGRAM_SIZE: usize = 65_535;
+
+const MAX_UDP_PAYLOAD: usize = 1232;
+static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+fn parse_unfragmented_udp(
+    packet: &[u8],
+) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, &[u8])> {
+    if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 {
+        return None;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if header_len < 20 || header_len + 8 > packet.len() || total_len != packet.len() {
+        return None;
+    }
+    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment & 0x3fff != 0 {
+        return None;
+    }
+    let udp = &packet[header_len..total_len];
+    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if udp_len != udp.len() || udp_len < 8 {
+        return None;
+    }
+    let local = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let remote = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let local_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let remote_port = u16::from_be_bytes([udp[2], udp[3]]);
+    if local_port == 0 || remote_port == 0 {
+        return None;
+    }
+    Some((local, remote, local_port, remote_port, &udp[8..]))
+}
+
+fn build_udp_reply(
+    remote: Ipv4Addr,
+    local: Ipv4Addr,
+    remote_port: u16,
+    local_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.len() > MAX_UDP_PAYLOAD {
+        return None;
+    }
+    let builder = etherparse::PacketBuilder::ipv4(
+        remote.octets(), local.octets(), 64,
+    ).udp(remote_port, local_port);
+    let mut packet = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut packet, payload).ok()?;
+    Some(packet)
+}
+
 
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
@@ -47,10 +103,33 @@ pub async fn run_udp_listener(
 /// Run the shared listener on a socket already bound by the Android network layer.
 pub async fn run_udp_listener_on_socket(
     socket: UdpSocket,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+) -> io::Result<()> {
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None).await
+}
+
+/// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
+pub async fn run_udp_listener_on_socket_with_egress(
+    socket: UdpSocket,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+    broker: Arc<UdpEgressBroker>,
+) -> io::Result<()> {
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker)).await
+}
+
+async fn run_udp_listener_inner(
+    socket: UdpSocket,
     mut registry: MultiPeerSessionRegistry,
     mut shutdown: oneshot::Receiver<()>,
     mut probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
+    egress_broker: Option<Arc<UdpEgressBroker>>,
 ) -> io::Result<()> {
     // The authenticated WireGuard ingress now feeds a bounded userspace
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
@@ -136,10 +215,56 @@ pub async fn run_udp_listener_on_socket(
                             socket.send_to(&packet, endpoint).await?;
                         }
                     }
-                    GatewayPacketResult::DecapsulatedIpv4 { packet, .. } => {
-                        // BoringTun has authenticated the peer and the registry
-                        // has validated its assigned source address and flow tuple.
-                        // Inject only that validated IPv4 packet into the stack.
+                    GatewayPacketResult::DecapsulatedIpv4 { peer_public_key, packet, .. } => {
+                        // BoringTun authenticated this peer and the registry has
+                        // registered its exact reverse-flow owner. UDP egress uses
+                        // a connected socket bound to the selected physical Wi-Fi.
+                        if packet.get(9) == Some(&17) {
+                            if let Some(broker) = egress_broker.as_ref() {
+                                if let Some((local, remote, local_port, remote_port, payload)) =
+                                    parse_unfragmented_udp(&packet)
+                                {
+                                    if payload.len() <= MAX_UDP_PAYLOAD {
+                                        if let Ok(fd) = broker.request_socket(
+                                            peer_public_key,
+                                            NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed),
+                                            SocketAddr::V4(SocketAddrV4::new(remote, remote_port)),
+                                            1,
+                                        ).await {
+                                            let raw_fd = fd.into_raw_fd();
+                                            let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(raw_fd) };
+                                            if std_socket.set_nonblocking(true).is_ok() {
+                                                if let Ok(egress) = UdpSocket::from_std(std_socket) {
+                                                    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
+                                                    let exchange = async {
+                                                        egress.send(payload).await?;
+                                                        let length = egress.recv(&mut response_payload).await?;
+                                                        Ok::<usize, io::Error>(length)
+                                                    };
+                                                    if let Ok(Ok(response_len)) =
+                                                        timeout(Duration::from_secs(5), exchange).await
+                                                    {
+                                                        if let Some(response_packet) = build_udp_reply(
+                                                            remote, local, remote_port, local_port,
+                                                            &response_payload[..response_len],
+                                                        ) {
+                                                            if let Ok((endpoint, encrypted)) =
+                                                                registry.encapsulate_return_packet(&response_packet)
+                                                            {
+                                                                socket.send_to(&encrypted, endpoint).await?;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                // Invalid, oversized, unsupported, or unavailable
+                                // UDP egress is deliberately dropped.
+                                continue;
+                            }
+                        }
                         stack_sink.send(packet).await?;
                     }
                     // IPv6 stays fail-closed until a complete IPv6 flow policy
