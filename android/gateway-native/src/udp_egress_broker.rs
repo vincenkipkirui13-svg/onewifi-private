@@ -186,7 +186,7 @@ impl UdpEgressBroker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::fd::IntoRawFd;
+    use std::os::fd::{FromRawFd, IntoRawFd};
 
     #[tokio::test]
     async fn accepts_one_socket_for_the_matching_request_and_generation() {
@@ -224,7 +224,10 @@ mod tests {
         broker.set_network_generation(3);
         let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
         let duplicate = reader.try_clone().unwrap();
-        assert!(broker.submit_socket_fd(request.request_id, 2, duplicate.into_raw_fd()).is_err());
+        let raw = duplicate.into_raw_fd();
+        assert!(broker.submit_socket_fd(request.request_id, 2, raw).is_err());
+        // Rejected submission leaves descriptor ownership with the caller.
+        drop(unsafe { OwnedFd::from_raw_fd(raw) });
         broker.revoke_peer("peer-B");
         assert!(waiting.await.unwrap().is_err());
         assert_eq!(broker.pending_count(), 0);
