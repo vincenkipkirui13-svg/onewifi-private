@@ -8,6 +8,8 @@ use zeroize::Zeroize;
 use std::ptr::null_mut;
 use std::os::fd::FromRawFd;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc, Mutex};
+use std::os::fd::RawFd;
+use crate::udp_egress_broker::UdpEgressBroker;
 use tracing::{error, info};
 use tracing_subscriber::prelude::__tracing_subscriber_SubscriberExt;
 
@@ -27,6 +29,7 @@ struct GatewayInstance {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     stop_requested: bool,
     status: Arc<AtomicU8>,
+    egress_broker: Arc<UdpEgressBroker>,
 }
 
 #[derive(serde::Deserialize)]
@@ -94,6 +97,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCre
         shutdown: None,
         stop_requested: false,
         status: Arc::new(AtomicU8::new(0)),
+        egress_broker: Arc::new(UdpEgressBroker::new(1)),
     }))) as usize as jlong
 }
 
@@ -299,6 +303,61 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             error!("Shared WireGuard UDP listener failed: {error_value}");
             java_string(&mut env, "Gateway UDP listener failed. Check protected diagnostics.")
         }
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeNextEgressRequest(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+) -> jstring {
+    if handle == 0 { return null_mut(); }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let request = match instance.lock() {
+        Ok(state) => state.egress_broker.poll_request(),
+        Err(_) => return null_mut(),
+    };
+    let Some(request) = request else { return null_mut(); };
+    let destination_ip = request.destination.ip().to_string();
+    let json = format!(
+        "{{\"requestId\":{},\"peerPublicKey\":\"{}\",\"flowId\":{},\"destinationIp\":\"{}\",\"destinationPort\":{},\"networkGeneration\":{},\"deadlineUnixMs\":{}}}",
+        request.request_id,
+        request.peer_public_key,
+        request.flow_id,
+        destination_ip,
+        request.destination.port(),
+        request.network_generation,
+        request.deadline_unix_ms
+    );
+    java_string(&mut env, &json)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSubmitEgressSocket(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    request_id: jlong,
+    network_generation: jlong,
+    socket_fd: jint,
+) -> jstring {
+    if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
+    if request_id <= 0 || network_generation < 0 || socket_fd < 0 {
+        return java_string(&mut env, "UDP egress socket hand-off parameters are invalid.");
+    }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let result = match instance.lock() {
+        Ok(state) => state.egress_broker.submit_socket_fd(
+            request_id as u64,
+            network_generation as u64,
+            socket_fd as RawFd,
+        ),
+        Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+    };
+    match result {
+        Ok(()) => null_mut(),
+        Err(_) => java_string(&mut env, "Native gateway rejected the UDP socket hand-off."),
     }
 }
 

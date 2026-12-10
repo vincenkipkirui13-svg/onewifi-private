@@ -17,10 +17,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.net.InetAddress
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -95,6 +98,7 @@ internal class GatewayForegroundService : Service() {
         var handle = 0L
         var pendingSocketFd = -1
         var networkMonitor: HomeGatewayNetworkMonitor? = null
+        var egressSocketJob: Job? = null
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
 
@@ -148,10 +152,19 @@ internal class GatewayForegroundService : Service() {
             networkMonitor.start()
             startLeaseMonitor(credential)
 
+            // Polling is deliberately bounded and idle until native authenticated
+            // UDP flows begin requesting sockets. Each returned descriptor is
+            // transferred once; rejected descriptors are closed here.
+            egressSocketJob = startEgressSocketWorker(handle)
+
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
             pendingSocketFd = -1
             val failure = NativeGatewayBridge.run(handle, socketFd)
+            runBlocking {
+                egressSocketJob?.cancelAndJoin()
+            }
+            egressSocketJob = null
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
                 android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")
@@ -160,6 +173,10 @@ internal class GatewayForegroundService : Service() {
             lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
+            runBlocking {
+                egressSocketJob?.cancelAndJoin()
+            }
+            egressSocketJob = null
             leaseJob?.cancel()
             leaseJob = null
             networkMonitor?.close()
@@ -184,6 +201,50 @@ internal class GatewayForegroundService : Service() {
             stopSelf(startId)
         }
     }
+
+    private fun startEgressSocketWorker(handle: Long): Job =
+        serviceScope.launch(Dispatchers.IO) {
+            val factory = HomeGatewayEgressSocketFactory(this@GatewayForegroundService)
+            while (isActive && !stopping.get()) {
+                val encoded = try {
+                    NativeGatewayBridge.nextEgressRequest(handle)
+                } catch (error: Exception) {
+                    android.util.Log.w(TAG, "Native UDP egress request polling stopped.", error)
+                    break
+                }
+                if (encoded.isNullOrBlank()) {
+                    delay(EGRESS_POLL_INTERVAL_MS)
+                    continue
+                }
+
+                var detachedFd = -1
+                var transferred = false
+                try {
+                    val request = JSONObject(encoded)
+                    val requestId = request.getLong("requestId")
+                    val generation = request.getLong("networkGeneration")
+                    val destination = InetAddress.getByName(request.getString("destinationIp"))
+                    val port = request.getInt("destinationPort")
+                    check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
+                        "UDP egress request expired before socket creation."
+                    }
+                    val bound = factory.createUdpSocket(destination, port)
+                    detachedFd = bound.fileDescriptor
+                    NativeGatewayBridge.submitEgressSocket(handle, requestId, generation, detachedFd)
+                    transferred = true
+                } catch (error: Exception) {
+                    android.util.Log.w(TAG, "A bounded UDP egress socket request was rejected.", error)
+                } finally {
+                    if (detachedFd >= 0 && !transferred) {
+                        try {
+                            ParcelFileDescriptor.adoptFd(detachedFd).close()
+                        } catch (closeError: Exception) {
+                            android.util.Log.w(TAG, "Could not close rejected UDP egress descriptor.", closeError)
+                        }
+                    }
+                }
+            }
+        }
 
     private fun startLeaseMonitor(credential: String) {
         leaseJob?.cancel()
@@ -295,6 +356,7 @@ internal class GatewayForegroundService : Service() {
         // The server lease is 90 seconds. Stop locally after 60 seconds without
         // a successful renewal so a stale bridge cannot outlive its lease.
         private const val MAX_HEARTBEAT_GAP_MS = 60_000L
+        private const val EGRESS_POLL_INTERVAL_MS = 75L
 
         @Volatile private var pendingConfig: String? = null
 

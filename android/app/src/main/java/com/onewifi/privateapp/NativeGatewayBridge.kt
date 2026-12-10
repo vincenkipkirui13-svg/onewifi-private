@@ -63,6 +63,20 @@ internal object NativeGatewayBridge {
         }
     }
 
+    fun nextEgressRequest(handle: Long): String? {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        return nativeNextEgressRequest(handle)
+    }
+
+    fun submitEgressSocket(handle: Long, requestId: Long, networkGeneration: Long, socketFileDescriptor: Int) {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        require(socketFileDescriptor >= 0) { "UDP egress socket descriptor is invalid." }
+        val error = nativeSubmitEgressSocket(handle, requestId, networkGeneration, socketFileDescriptor)
+        check(error == null) { error ?: "Native gateway rejected the UDP socket." }
+    }
+
     fun status(handle: Long): String {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
@@ -84,6 +98,8 @@ internal object NativeGatewayBridge {
     private external fun nativeCreate(): Long
     private external fun nativeSetConfig(handle: Long, tomlConfig: String): String?
     private external fun nativeRun(handle: Long, socketFileDescriptor: Int): String?
+    private external fun nativeNextEgressRequest(handle: Long): String?
+    private external fun nativeSubmitEgressSocket(handle: Long, requestId: Long, networkGeneration: Long, socketFileDescriptor: Int): String?
     private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)
