@@ -52,6 +52,7 @@ class GatewayPeerSyncApi {
             connection.disconnect()
         }
     }
+    // Kept internal so JVM tests can validate untrusted queue payloads directly.
     internal fun parseQueueResponse(responseText: String): GatewayPeerQueue {
         val response = try { JSONObject(responseText) } catch (_: Exception) { JSONObject() }
         val array = response.optJSONArray("peers") ?: org.json.JSONArray()
