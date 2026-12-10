@@ -33,7 +33,7 @@ pub enum GatewayPacketResult {
     /// An encrypted WireGuard datagram to send back through the shared UDP socket.
     SendToNetwork { peer_public_key: String, endpoint: SocketAddr, packets: Vec<Vec<u8>> },
     /// An authenticated inner IPv4 packet. It is NOT forwarded to the internet yet.
-    DecapsulatedIpv4 { packet: Vec<u8>, destination: Ipv4Addr },
+    DecapsulatedIpv4 { peer_public_key: String, packet: Vec<u8>, destination: Ipv4Addr },
     /// An authenticated inner IPv6 packet. It is NOT forwarded to the internet yet.
     DecapsulatedIpv6 { packet: Vec<u8>, destination: std::net::Ipv6Addr },
     /// A valid packet that produced no immediate output.
@@ -227,6 +227,7 @@ impl MultiPeerSessionRegistry {
                     }
                     peer.endpoint = Some(source);
                     return GatewayPacketResult::DecapsulatedIpv4 {
+                        peer_public_key: peer_key.clone(),
                         packet: packet.to_vec(),
                         destination,
                     };

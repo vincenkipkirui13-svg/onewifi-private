@@ -268,6 +268,7 @@ fn removing_peer_revokes_its_live_flow_state_without_affecting_other_peers() {
     assert_eq!(
         send_raw_inner(&mut peer_b, &mut registry, b_endpoint, &udp_inner([10, 77, 0, 3], 51002)),
         GatewayPacketResult::DecapsulatedIpv4 {
+            peer_public_key: b_public.clone(),
             packet: udp_inner([10, 77, 0, 3], 51002),
             destination: "1.1.1.1".parse().unwrap(),
         }
@@ -304,9 +305,10 @@ async fn authenticated_wireguard_udp_flow_round_trips_through_userspace_stack() 
     builder.write(&mut outbound, request).unwrap();
 
     let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &outbound);
-    let GatewayPacketResult::DecapsulatedIpv4 { packet, destination } = accepted else {
+    let GatewayPacketResult::DecapsulatedIpv4 { peer_public_key, packet, destination } = accepted else {
         panic!("Expected authenticated IPv4 packet from the registered peer.");
     };
+    assert_eq!(peer_public_key, remote_public, "authenticated owner must accompany the decapsulated packet");
     assert_eq!(destination, server_ip);
 
     let (stack, runner, udp, _tcp) = StackBuilder::default()
