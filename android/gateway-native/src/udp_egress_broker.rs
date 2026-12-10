@@ -273,6 +273,29 @@ mod tests {
         assert_eq!(broker.pending_count(), 0);
     }
     #[tokio::test]
+    async fn network_generation_change_cancels_pending_tcp_handoffs() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(4));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "peer-generation".into(),
+                    44,
+                    "203.0.113.20:443".parse().unwrap(),
+                    4,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP request should be queued");
+        assert_eq!(request.network_generation, 4);
+        broker.set_network_generation(5);
+        assert_eq!(broker.current_network_generation(), 5);
+        assert!(waiting.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
     async fn tcp_requests_are_tagged_and_use_the_same_bounded_handoff() {
         let broker = std::sync::Arc::new(UdpEgressBroker::new(11));
         let waiting = {
