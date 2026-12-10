@@ -324,6 +324,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeNex
     let destination_ip = request.destination.ip().to_string();
     let json = format!(
         "{{\"requestId\":{},\"peerPublicKey\":\"{}\",\"flowId\":{},\"destinationIp\":\"{}\",\"destinationPort\":{},\"networkGeneration\":{},\"deadlineUnixMs\":{}}}",
+        protocol,
         request.request_id,
         request.peer_public_key,
         request.flow_id,
