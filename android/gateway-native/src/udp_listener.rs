@@ -254,23 +254,20 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
-                if let Some(Ok((peer_public_key, Some(response_packet)))) = completed {
+                if let Some(Ok((peer_public_key, response))) = completed {
                     let remove_udp_entry = if let Some(tasks) = udp_peer_tasks.get_mut(&peer_public_key) {
                         tasks.retain(|task| !task.is_finished());
                         tasks.is_empty()
                     } else { false };
                     if remove_udp_entry { udp_peer_tasks.remove(&peer_public_key); }
-                    if registry.contains_peer(&peer_public_key) {
-                        if let Ok((endpoint, encrypted)) =
-                            registry.encapsulate_return_packet(&response_packet)
-                        {
-                            socket.send_to(&encrypted, endpoint).await?;
+                    if let Some(response_packet) = response {
+                        if registry.contains_peer(&peer_public_key) {
+                            if let Ok((endpoint, encrypted)) =
+                                registry.encapsulate_return_packet(&response_packet)
+                            {
+                                socket.send_to(&encrypted, endpoint).await?;
+                            }
                         }
-                    }
-                } else if let Some(Ok((peer_public_key, None))) = completed {
-                    if let Some(tasks) = udp_peer_tasks.get_mut(&peer_public_key) {
-                        tasks.retain(|task| !task.is_finished());
-                        if tasks.is_empty() { udp_peer_tasks.remove(&peer_public_key); }
                     }
                 }
             }
@@ -314,6 +311,7 @@ async fn run_udp_listener_inner(
                                         let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                         if flow_id != 0 {
                                             let task_peer = peer_public_key.clone();
+                                            let map_peer = peer_public_key.clone();
                                             let broker = Arc::clone(broker);
                                             tcp_peer_task_counts.insert(peer_public_key.clone(), peer_task_count + 1);
                                             let abort_handle = tcp_egress_tasks.spawn(async move {
@@ -326,7 +324,7 @@ async fn run_udp_listener_inner(
                                                 ).await;
                                                 (task_peer, result)
                                             });
-                                            tcp_peer_tasks.entry(peer_public_key.clone()).or_default().push(abort_handle);
+                                            tcp_peer_tasks.entry(map_peer).or_default().push(abort_handle);
                                         }
                                     }
                                 }
