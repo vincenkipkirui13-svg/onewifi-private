@@ -209,7 +209,7 @@ internal class GatewayForegroundService : Service() {
                 val encoded = try {
                     NativeGatewayBridge.nextEgressRequest(handle)
                 } catch (error: Exception) {
-                    android.util.Log.w(TAG, "Native UDP egress request polling stopped.", error)
+                    android.util.Log.w(TAG, "Native egress request polling stopped.", error)
                     break
                 }
                 if (encoded.isNullOrBlank()) {
@@ -219,27 +219,34 @@ internal class GatewayForegroundService : Service() {
 
                 var detachedFd = -1
                 var transferred = false
+                var protocol = "unknown"
                 try {
                     val request = JSONObject(encoded)
+                    protocol = request.getString("protocol")
+                    check(protocol == "udp" || protocol == "tcp") { "Unsupported egress transport." }
                     val requestId = request.getLong("requestId")
                     val generation = request.getLong("networkGeneration")
                     val destination = InetAddress.getByName(request.getString("destinationIp"))
                     val port = request.getInt("destinationPort")
                     check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
-                        "UDP egress request expired before socket creation."
+                        "Egress request expired before socket creation."
                     }
-                    val bound = factory.createUdpSocket(destination, port)
+                    val bound = if (protocol == "tcp") {
+                        factory.createTcpSocket(destination, port)
+                    } else {
+                        factory.createUdpSocket(destination, port)
+                    }
                     detachedFd = bound.fileDescriptor
                     NativeGatewayBridge.submitEgressSocket(handle, requestId, generation, detachedFd)
                     transferred = true
                 } catch (error: Exception) {
-                    android.util.Log.w(TAG, "A bounded UDP egress socket request was rejected.", error)
+                    android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
                 } finally {
                     if (detachedFd >= 0 && !transferred) {
                         try {
                             ParcelFileDescriptor.adoptFd(detachedFd).close()
                         } catch (closeError: Exception) {
-                            android.util.Log.w(TAG, "Could not close rejected UDP egress descriptor.", closeError)
+                            android.util.Log.w(TAG, "Could not close rejected egress descriptor.", closeError)
                         }
                     }
                 }

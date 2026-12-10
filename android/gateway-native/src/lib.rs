@@ -322,8 +322,13 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeNex
     };
     let Some(request) = request else { return null_mut(); };
     let destination_ip = request.destination.ip().to_string();
+    let protocol = match request.protocol {
+        crate::udp_egress_broker::EgressProtocol::Udp => "udp",
+        crate::udp_egress_broker::EgressProtocol::Tcp => "tcp",
+    };
     let json = format!(
-        "{{\"requestId\":{},\"peerPublicKey\":\"{}\",\"flowId\":{},\"destinationIp\":\"{}\",\"destinationPort\":{},\"networkGeneration\":{},\"deadlineUnixMs\":{}}}",
+        "{{\"protocol\":\"{}\",\"requestId\":{},\"peerPublicKey\":\"{}\",\"flowId\":{},\"destinationIp\":\"{}\",\"destinationPort\":{},\"networkGeneration\":{},\"deadlineUnixMs\":{}}}",
+        protocol,
         request.request_id,
         request.peer_public_key,
         request.flow_id,

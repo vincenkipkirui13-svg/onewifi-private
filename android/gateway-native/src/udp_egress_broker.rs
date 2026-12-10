@@ -19,8 +19,12 @@ pub const MAX_PENDING_UDP_EGRESS: usize = 16;
 pub const MAX_PENDING_PER_PEER: usize = 4;
 pub const UDP_EGRESS_DEADLINE: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EgressProtocol { Udp, Tcp }
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UdpEgressRequest {
+    pub protocol: EgressProtocol,
     pub request_id: u64,
     pub peer_public_key: String,
     pub flow_id: u64,
@@ -65,11 +69,22 @@ impl UdpEgressBroker {
     }
 
     pub async fn request_socket(
-        &self,
-        peer_public_key: String,
-        flow_id: u64,
-        destination: SocketAddr,
+        &self, peer_public_key: String, flow_id: u64, destination: SocketAddr,
         network_generation: u64,
+    ) -> io::Result<OwnedFd> {
+        self.request_socket_for(EgressProtocol::Udp, peer_public_key, flow_id, destination, network_generation).await
+    }
+
+    pub async fn request_tcp_socket(
+        &self, peer_public_key: String, flow_id: u64, destination: SocketAddr,
+        network_generation: u64,
+    ) -> io::Result<OwnedFd> {
+        self.request_socket_for(EgressProtocol::Tcp, peer_public_key, flow_id, destination, network_generation).await
+    }
+
+    async fn request_socket_for(
+        &self, protocol: EgressProtocol, peer_public_key: String, flow_id: u64,
+        destination: SocketAddr, network_generation: u64,
     ) -> io::Result<OwnedFd> {
         if peer_public_key.is_empty() || peer_public_key.len() > 128 || flow_id == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP flow owner."));
@@ -105,6 +120,7 @@ impl UdpEgressBroker {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default().as_millis().saturating_add(UDP_EGRESS_DEADLINE.as_millis()) as u64;
         let request = UdpEgressRequest {
+            protocol,
             request_id,
             peer_public_key,
             flow_id,
@@ -252,4 +268,27 @@ mod tests {
         for task in tasks { assert!(task.await.unwrap().is_err()); }
         assert_eq!(broker.pending_count(), 0);
     }
+    #[tokio::test]
+    async fn tcp_requests_are_tagged_and_use_the_same_bounded_handoff() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(11));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "peer-T".into(), 91, "203.0.113.10:443".parse().unwrap(), 11
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP request should be available");
+        assert_eq!(request.protocol, EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "peer-T");
+        assert_eq!(request.destination, "203.0.113.10:443".parse::<SocketAddr>().unwrap());
+
+        let (reader, _writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let duplicate = reader.try_clone().unwrap();
+        broker.submit_socket_fd(request.request_id, 11, duplicate.into_raw_fd()).unwrap();
+        assert!(waiting.await.unwrap().is_ok());
+    }
+
 }
