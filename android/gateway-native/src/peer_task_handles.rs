@@ -51,6 +51,7 @@ mod tests {
         tasks.track("other-peer".into(), other);
 
         tasks.revoke("revoked-peer");
+        tokio::task::yield_now().await;
         assert!(tasks.prune_finished("revoked-peer"));
         assert!(!tasks.prune_finished("other-peer"));
         assert_eq!(join_set.len(), 2);
