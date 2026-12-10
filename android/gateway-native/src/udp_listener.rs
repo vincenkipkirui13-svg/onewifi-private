@@ -255,10 +255,11 @@ async fn run_udp_listener_inner(
             }
             completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
                 if let Some(Ok((peer_public_key, Some(response_packet)))) = completed {
-                    if let Some(tasks) = udp_peer_tasks.get_mut(&peer_public_key) {
+                    let remove_udp_entry = if let Some(tasks) = udp_peer_tasks.get_mut(&peer_public_key) {
                         tasks.retain(|task| !task.is_finished());
-                        if tasks.is_empty() { udp_peer_tasks.remove(&peer_public_key); }
-                    }
+                        tasks.is_empty()
+                    } else { false };
+                    if remove_udp_entry { udp_peer_tasks.remove(&peer_public_key); }
                     if registry.contains_peer(&peer_public_key) {
                         if let Ok((endpoint, encrypted)) =
                             registry.encapsulate_return_packet(&response_packet)
@@ -281,10 +282,11 @@ async fn run_udp_listener_inner(
                             tcp_peer_task_counts.remove(&peer_public_key);
                         }
                     }
-                    if let Some(tasks) = tcp_peer_tasks.get_mut(&peer_public_key) {
+                    let remove_tcp_entry = if let Some(tasks) = tcp_peer_tasks.get_mut(&peer_public_key) {
                         tasks.retain(|task| !task.is_finished());
-                        if tasks.is_empty() { tcp_peer_tasks.remove(&peer_public_key); }
-                    }
+                        tasks.is_empty()
+                    } else { false };
+                    if remove_tcp_entry { tcp_peer_tasks.remove(&peer_public_key); }
                     if let Err(error) = result {
                         tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
                     }
