@@ -15,6 +15,7 @@ pub mod flow_policy;
 pub mod multi_peer;
 pub mod udp_probe;
 pub mod udp_listener;
+pub mod udp_egress_broker;
 
 #[cfg(test)]
 mod isolation_tests;
