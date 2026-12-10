@@ -219,9 +219,10 @@ internal class GatewayForegroundService : Service() {
 
                 var detachedFd = -1
                 var transferred = false
+                var protocol = "unknown"
                 try {
                     val request = JSONObject(encoded)
-                    val protocol = request.getString("protocol")
+                    protocol = request.getString("protocol")
                     check(protocol == "udp" || protocol == "tcp") { "Unsupported egress transport." }
                     val requestId = request.getLong("requestId")
                     val generation = request.getLong("networkGeneration")
