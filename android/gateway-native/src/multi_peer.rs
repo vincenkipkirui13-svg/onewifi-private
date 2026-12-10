@@ -150,6 +150,26 @@ impl MultiPeerSessionRegistry {
         self.ip_owners.get(&address).is_some_and(|owner| owner == peer_public_key_base64)
     }
 
+    /// Verify both peer address ownership and the exact admitted TCP five-tuple.
+    pub fn owns_tcp_flow(
+        &mut self,
+        peer_public_key_base64: &str,
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+    ) -> bool {
+        self.owns_assigned_ip(peer_public_key_base64, source)
+            && self.flow_policy.owns_tcp_flow(
+                peer_public_key_base64,
+                source,
+                destination,
+                source_port,
+                destination_port,
+                Instant::now(),
+            )
+    }
+
     pub fn peer_owns_address(&self, peer_public_key_base64: &str, address: &str) -> bool {
         let Ok(ip) = address.parse::<Ipv4Addr>() else {
             return false;
