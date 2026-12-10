@@ -167,8 +167,10 @@ impl UdpEgressBroker {
         // From this point, even a failed oneshot send drops and closes the FD.
         let owned = unsafe { OwnedFd::from_raw_fd(fd) };
         let entry = pending.remove(&request_id).expect("entry was checked while locked");
-        entry.completion.send(owned)
-            .map_err(|_| io::Error::new(io::ErrorKind::Interrupted, "UDP requester has stopped."))?;
+        // The descriptor is consumed once the request is accepted, even if
+        // the async waiter was cancelled between validation and delivery.
+        // Report ownership transfer to JNI so Kotlin never closes it twice.
+        let _ = entry.completion.send(owned);
         Ok(())
     }
 
