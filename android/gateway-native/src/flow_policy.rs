@@ -145,6 +145,35 @@ impl FlowPolicy {
     pub fn is_empty(&self) -> bool {
         self.flows.is_empty()
     }
+
+    /// Confirm that an accepted TCP stream matches a currently authorized
+    /// outbound five-tuple owned by the same authenticated peer.
+    pub fn owns_tcp_flow(
+        &mut self,
+        peer_id: &str,
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+        now: Instant,
+    ) -> bool {
+        self.expire(now);
+        let tuple = FlowTuple {
+            protocol: Protocol::Tcp,
+            source,
+            destination,
+            source_port,
+            destination_port,
+        };
+        self.flows.get_mut(&tuple).is_some_and(|record| {
+            if record.peer_id == peer_id {
+                record.last_seen = now;
+                true
+            } else {
+                false
+            }
+        })
+    }
 }
 
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
@@ -391,4 +420,21 @@ mod tests {
         policy.authorize_outbound(PEER_A, A_IP, &udp, now).unwrap();
         assert_eq!(policy.len(), 2);
     }
+    #[test]
+    fn accepted_tcp_stream_requires_exact_live_peer_owned_tuple() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        let outbound = packet(6, A_IP, SERVER_IP, 51000, 443);
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+
+        assert!(policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51000, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_B, A_IP, SERVER_IP, 51000, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51001, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_A, B_IP, SERVER_IP, 51000, 443, now));
+
+        let expired = now + TCP_IDLE_TIMEOUT + Duration::from_secs(1);
+        assert!(!policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51000, 443, expired));
+        assert!(policy.is_empty());
+    }
+
 }
