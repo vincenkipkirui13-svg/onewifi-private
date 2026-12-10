@@ -12,7 +12,7 @@ use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::UdpSocket;
 use tokio::time::timeout;
-use crate::udp_egress_broker::UdpEgressBroker;
+use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_UDP_EGRESS};
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
@@ -291,6 +291,88 @@ async fn run_udp_listener_inner(
                 }
             }
         }
+    }
+}
+
+
+#[cfg(test)]
+mod udp_egress_packet_tests {
+    use super::*;
+
+    fn make_udp_packet(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4(
+            source.octets(), destination.octets(), 64,
+        ).udp(source_port, destination_port);
+        let mut packet = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut packet, payload).unwrap();
+        packet
+    }
+
+    #[test]
+    fn parses_authenticated_udp_tuple_and_payload() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let packet = make_udp_packet(local, remote, 53000, 53, b"dns-query");
+        let parsed = parse_unfragmented_udp(&packet).unwrap();
+        assert_eq!(parsed.0, local);
+        assert_eq!(parsed.1, remote);
+        assert_eq!(parsed.2, 53000);
+        assert_eq!(parsed.3, 53);
+        assert_eq!(parsed.4, b"dns-query");
+    }
+
+    #[test]
+    fn rejects_truncated_fragmented_and_inconsistent_udp_packets() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"query");
+        assert!(parse_unfragmented_udp(&valid[..valid.len() - 1]).is_none());
+
+        let mut fragmented = valid.clone();
+        fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&fragmented).is_none());
+
+        let mut wrong_udp_length = valid;
+        wrong_udp_length[24..26].copy_from_slice(&7u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&wrong_udp_length).is_none());
+    }
+
+    #[test]
+    fn builds_reverse_udp_packet_with_correct_addresses_and_ports() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let reply = build_udp_reply(remote, local, 53, 53000, b"dns-answer").unwrap();
+        let headers = etherparse::PacketHeaders::from_ip_slice(&reply).unwrap();
+        match headers.ip.unwrap() {
+            etherparse::IpHeader::Version4(header, _) => {
+                assert_eq!(header.source, remote.octets());
+                assert_eq!(header.destination, local.octets());
+            }
+            _ => panic!("expected IPv4 reply"),
+        }
+        match headers.transport.unwrap() {
+            etherparse::TransportHeader::Udp(header) => {
+                assert_eq!(header.source_port, 53);
+                assert_eq!(header.destination_port, 53000);
+            }
+            _ => panic!("expected UDP reply"),
+        }
+    }
+
+    #[test]
+    fn refuses_udp_payloads_over_safe_mtu_budget() {
+        let payload = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        assert!(build_udp_reply(
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53, 53000, &payload,
+        ).is_none());
     }
 }
 
