@@ -5,20 +5,105 @@
 //! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::fd::{FromRawFd, IntoRawFd};
 use std::time::Duration;
 use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::UdpSocket;
+use tokio::time::timeout;
+use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_UDP_EGRESS};
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
+use tokio::task::JoinSet;
 
 use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
 use crate::udp_probe::{has_probe_magic, parse_frame, registration_frame, response_frame, ProbeFrame};
 use zeroize::Zeroize;
 
 const MAX_DATAGRAM_SIZE: usize = 65_535;
+
+const MAX_UDP_PAYLOAD: usize = 1232;
+static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+
+async fn perform_udp_egress(
+    broker: Arc<UdpEgressBroker>,
+    peer_public_key: String,
+    flow_id: u64,
+    remote: Ipv4Addr,
+    remote_port: u16,
+    local: Ipv4Addr,
+    local_port: u16,
+    payload: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let destination = SocketAddr::V4(SocketAddrV4::new(remote, remote_port));
+    let fd = broker.request_socket(peer_public_key, flow_id, destination, 1).await.ok()?;
+    let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd.into_raw_fd()) };
+    std_socket.set_nonblocking(true).ok()?;
+    let egress = UdpSocket::from_std(std_socket).ok()?;
+    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
+    let exchange = async {
+        egress.send(&payload).await?;
+        let length = egress.recv(&mut response_payload).await?;
+        Ok::<usize, io::Error>(length)
+    };
+    let response_len = timeout(Duration::from_secs(5), exchange).await.ok()?.ok()?;
+    build_udp_reply(
+        remote, local, remote_port, local_port, &response_payload[..response_len],
+    )
+}
+
+fn parse_unfragmented_udp(
+    packet: &[u8],
+) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, &[u8])> {
+    if packet.len() < 28 || packet[0] >> 4 != 4 || packet[9] != 17 {
+        return None;
+    }
+    let header_len = usize::from(packet[0] & 0x0f) * 4;
+    let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
+    if header_len < 20 || header_len + 8 > packet.len() || total_len != packet.len() {
+        return None;
+    }
+    let fragment = u16::from_be_bytes([packet[6], packet[7]]);
+    if fragment & 0x3fff != 0 {
+        return None;
+    }
+    let udp = &packet[header_len..total_len];
+    let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+    if udp_len != udp.len() || udp_len < 8 {
+        return None;
+    }
+    let local = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+    let remote = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    let local_port = u16::from_be_bytes([udp[0], udp[1]]);
+    let remote_port = u16::from_be_bytes([udp[2], udp[3]]);
+    if local_port == 0 || remote_port == 0 {
+        return None;
+    }
+    Some((local, remote, local_port, remote_port, &udp[8..]))
+}
+
+fn build_udp_reply(
+    remote: Ipv4Addr,
+    local: Ipv4Addr,
+    remote_port: u16,
+    local_port: u16,
+    payload: &[u8],
+) -> Option<Vec<u8>> {
+    if payload.len() > MAX_UDP_PAYLOAD {
+        return None;
+    }
+    let builder = etherparse::PacketBuilder::ipv4(
+        remote.octets(), local.octets(), 64,
+    ).udp(remote_port, local_port);
+    let mut packet = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut packet, payload).ok()?;
+    Some(packet)
+}
+
 
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
@@ -47,10 +132,33 @@ pub async fn run_udp_listener(
 /// Run the shared listener on a socket already bound by the Android network layer.
 pub async fn run_udp_listener_on_socket(
     socket: UdpSocket,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+) -> io::Result<()> {
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None).await
+}
+
+/// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
+pub async fn run_udp_listener_on_socket_with_egress(
+    socket: UdpSocket,
+    registry: MultiPeerSessionRegistry,
+    shutdown: oneshot::Receiver<()>,
+    probe: Option<UdpProbeConfig>,
+    status: Arc<AtomicU8>,
+    broker: Arc<UdpEgressBroker>,
+) -> io::Result<()> {
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker)).await
+}
+
+async fn run_udp_listener_inner(
+    socket: UdpSocket,
     mut registry: MultiPeerSessionRegistry,
     mut shutdown: oneshot::Receiver<()>,
     mut probe: Option<UdpProbeConfig>,
     status: Arc<AtomicU8>,
+    egress_broker: Option<Arc<UdpEgressBroker>>,
 ) -> io::Result<()> {
     // The authenticated WireGuard ingress now feeds a bounded userspace
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
@@ -80,6 +188,7 @@ pub async fn run_udp_listener_on_socket(
         socket.send_to(&registration, config.verifier_endpoint).await?;
     }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
+    let mut udp_egress_tasks: JoinSet<Option<Vec<u8>>> = JoinSet::new();
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -89,6 +198,15 @@ pub async fn run_udp_listener_on_socket(
                 runner_task.abort();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
+                if let Some(Ok(Some(response_packet))) = completed {
+                    if let Ok((endpoint, encrypted)) =
+                        registry.encapsulate_return_packet(&response_packet)
+                    {
+                        socket.send_to(&encrypted, endpoint).await?;
+                    }
+                }
             }
             outbound = stack_stream.next() => {
                 match outbound {
@@ -136,10 +254,28 @@ pub async fn run_udp_listener_on_socket(
                             socket.send_to(&packet, endpoint).await?;
                         }
                     }
-                    GatewayPacketResult::DecapsulatedIpv4 { packet, .. } => {
-                        // BoringTun has authenticated the peer and the registry
-                        // has validated its assigned source address and flow tuple.
-                        // Inject only that validated IPv4 packet into the stack.
+                    GatewayPacketResult::DecapsulatedIpv4 { peer_public_key, packet, .. } => {
+                        // Authenticated UDP flows use bounded asynchronous tasks so
+                        // one slow DNS/server response cannot stall other family peers.
+                        if packet.get(9) == Some(&17) {
+                            if let Some(broker) = egress_broker.as_ref() {
+                                if udp_egress_tasks.len() < MAX_PENDING_UDP_EGRESS {
+                                    if let Some((local, remote, local_port, remote_port, payload)) =
+                                        parse_unfragmented_udp(&packet)
+                                    {
+                                        if payload.len() <= MAX_UDP_PAYLOAD {
+                                            let broker = Arc::clone(broker);
+                                            let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
+                                            udp_egress_tasks.spawn(perform_udp_egress(
+                                                broker, peer_public_key, flow_id, remote, remote_port,
+                                                local, local_port, payload.to_vec(),
+                                            ));
+                                        }
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                         stack_sink.send(packet).await?;
                     }
                     // IPv6 stays fail-closed until a complete IPv6 flow policy
@@ -155,6 +291,138 @@ pub async fn run_udp_listener_on_socket(
                 }
             }
         }
+    }
+}
+
+
+
+#[cfg(test)]
+mod udp_egress_exchange_tests {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+
+    #[tokio::test]
+    async fn broker_socket_performs_udp_exchange_and_builds_return_packet() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 128];
+            let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+            server.send_to(&buffer[..length], peer).await.unwrap();
+        });
+
+        let broker = Arc::new(UdpEgressBroker::new(1));
+        let egress_task = tokio::spawn(perform_udp_egress(
+            Arc::clone(&broker),
+            "authenticated-peer".to_string(),
+            77,
+            Ipv4Addr::LOCALHOST,
+            server_address.port(),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53000,
+            b"onewifi-udp-test".to_vec(),
+        ));
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native task must request an Android socket");
+        assert_eq!(request.peer_public_key, "authenticated-peer");
+        assert_eq!(request.destination, server_address);
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 1, socket.into_raw_fd()).unwrap();
+
+        let response = timeout(Duration::from_secs(3), egress_task)
+            .await.unwrap().unwrap().expect("UDP exchange should return a packet");
+        let (local, remote, local_port, remote_port, payload) =
+            parse_unfragmented_udp(&response).expect("valid reverse UDP packet");
+        assert_eq!(local, Ipv4Addr::LOCALHOST);
+        assert_eq!(remote, Ipv4Addr::new(10, 77, 0, 2));
+        assert_eq!(local_port, server_address.port());
+        assert_eq!(remote_port, 53000);
+        assert_eq!(payload, b"onewifi-udp-test");
+        server_task.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod udp_egress_packet_tests {
+    use super::*;
+
+    fn make_udp_packet(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        source_port: u16,
+        destination_port: u16,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let builder = etherparse::PacketBuilder::ipv4(
+            source.octets(), destination.octets(), 64,
+        ).udp(source_port, destination_port);
+        let mut packet = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut packet, payload).unwrap();
+        packet
+    }
+
+    #[test]
+    fn parses_authenticated_udp_tuple_and_payload() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let packet = make_udp_packet(local, remote, 53000, 53, b"dns-query");
+        let parsed = parse_unfragmented_udp(&packet).unwrap();
+        assert_eq!(parsed.0, local);
+        assert_eq!(parsed.1, remote);
+        assert_eq!(parsed.2, 53000);
+        assert_eq!(parsed.3, 53);
+        assert_eq!(parsed.4, b"dns-query");
+    }
+
+    #[test]
+    fn rejects_truncated_fragmented_and_inconsistent_udp_packets() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"query");
+        assert!(parse_unfragmented_udp(&valid[..valid.len() - 1]).is_none());
+
+        let mut fragmented = valid.clone();
+        fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&fragmented).is_none());
+
+        let mut wrong_udp_length = valid;
+        wrong_udp_length[24..26].copy_from_slice(&7u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&wrong_udp_length).is_none());
+    }
+
+    #[test]
+    fn builds_reverse_udp_packet_with_correct_addresses_and_ports() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let reply = build_udp_reply(remote, local, 53, 53000, b"dns-answer").unwrap();
+        let headers = etherparse::PacketHeaders::from_ip_slice(&reply).unwrap();
+        match headers.net.unwrap() {
+            etherparse::NetHeaders::Ipv4(header, _) => {
+                assert_eq!(header.source, remote.octets());
+                assert_eq!(header.destination, local.octets());
+            }
+            _ => panic!("expected IPv4 reply"),
+        }
+        match headers.transport.unwrap() {
+            etherparse::TransportHeader::Udp(header) => {
+                assert_eq!(header.source_port, 53);
+                assert_eq!(header.destination_port, 53000);
+            }
+            _ => panic!("expected UDP reply"),
+        }
+    }
+
+    #[test]
+    fn refuses_udp_payloads_over_safe_mtu_budget() {
+        let payload = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        assert!(build_udp_reply(
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53, 53000, &payload,
+        ).is_none());
     }
 }
 
