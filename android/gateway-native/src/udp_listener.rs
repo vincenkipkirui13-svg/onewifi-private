@@ -1,8 +1,8 @@
 //! Shared UDP socket for the ONEWIFI home gateway.
 //!
-//! This listener only handles WireGuard UDP datagrams. Authenticated inner IP
-//! packets are deliberately discarded until the separate forwarding/NAT stage
-//! is implemented and tested.
+//! The listener authenticates WireGuard datagrams, injects validated IPv4
+//! packets into a bounded userspace stack, and encrypts only authorized reverse
+//! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
 
 use std::io;
 use std::net::SocketAddr;
