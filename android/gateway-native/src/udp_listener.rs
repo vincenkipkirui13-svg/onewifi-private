@@ -399,8 +399,8 @@ mod udp_egress_packet_tests {
         let remote = Ipv4Addr::new(1, 1, 1, 1);
         let reply = build_udp_reply(remote, local, 53, 53000, b"dns-answer").unwrap();
         let headers = etherparse::PacketHeaders::from_ip_slice(&reply).unwrap();
-        match headers.ip.unwrap() {
-            etherparse::IpHeader::Version4(header, _) => {
+        match headers.net.unwrap() {
+            etherparse::NetHeaders::Ipv4(header, _) => {
                 assert_eq!(header.source, remote.octets());
                 assert_eq!(header.destination, local.octets());
             }
