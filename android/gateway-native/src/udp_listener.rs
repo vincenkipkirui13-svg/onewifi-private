@@ -295,6 +295,56 @@ async fn run_udp_listener_inner(
 }
 
 
+
+#[cfg(test)]
+mod udp_egress_exchange_tests {
+    use super::*;
+    use std::os::fd::IntoRawFd;
+
+    #[tokio::test]
+    async fn broker_socket_performs_udp_exchange_and_builds_return_packet() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 128];
+            let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+            server.send_to(&buffer[..length], peer).await.unwrap();
+        });
+
+        let broker = Arc::new(UdpEgressBroker::new(1));
+        let egress_task = tokio::spawn(perform_udp_egress(
+            Arc::clone(&broker),
+            "authenticated-peer".to_string(),
+            77,
+            Ipv4Addr::LOCALHOST,
+            server_address.port(),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53000,
+            b"onewifi-udp-test".to_vec(),
+        ));
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native task must request an Android socket");
+        assert_eq!(request.peer_public_key, "authenticated-peer");
+        assert_eq!(request.destination, server_address);
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 1, socket.into_raw_fd()).unwrap();
+
+        let response = timeout(Duration::from_secs(3), egress_task)
+            .await.unwrap().unwrap().expect("UDP exchange should return a packet");
+        let (local, remote, local_port, remote_port, payload) =
+            parse_unfragmented_udp(&response).expect("valid reverse UDP packet");
+        assert_eq!(local, Ipv4Addr::LOCALHOST);
+        assert_eq!(remote, Ipv4Addr::new(10, 77, 0, 2));
+        assert_eq!(local_port, server_address.port());
+        assert_eq!(remote_port, 53000);
+        assert_eq!(payload, b"onewifi-udp-test");
+        server_task.await.unwrap();
+    }
+}
+
 #[cfg(test)]
 mod udp_egress_packet_tests {
     use super::*;
