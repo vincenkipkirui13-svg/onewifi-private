@@ -87,6 +87,10 @@ jobs:
           grep -Fq 'com.wireguard.android.backend.GoBackend$VpnService' /tmp/onewifi-merged-manifest.txt
           grep -Fq 'android.permission.BIND_VPN_SERVICE' /tmp/onewifi-merged-manifest.txt
           grep -Fq 'android.net.VpnService' /tmp/onewifi-merged-manifest.txt
+          # Keep both the stable invitation host and the current app preview
+          # host routable into the Android app.
+          grep -Fq 'product-import-website.vercel.app' /tmp/onewifi-merged-manifest.txt
+          grep -Fq 'onewifi-private-v-5b81.vercel.app' /tmp/onewifi-merged-manifest.txt
           unzip -Z1 "$APK" | grep -Fxq 'lib/arm64-v8a/libwg-go.so'
 
       - name: Upload debug APK
