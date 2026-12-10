@@ -77,6 +77,14 @@ internal object NativeGatewayBridge {
         check(error == null) { error ?: "Native gateway rejected the UDP socket." }
     }
 
+    fun updateNetworkGeneration(handle: Long, networkGeneration: Long) {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        require(networkGeneration > 0L) { "Home Wi-Fi generation is invalid." }
+        val error = nativeUpdateNetworkGeneration(handle, networkGeneration)
+        check(error == null) { error ?: "Native gateway rejected the network generation." }
+    }
+
     fun status(handle: Long): String {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
@@ -100,6 +108,7 @@ internal object NativeGatewayBridge {
     private external fun nativeRun(handle: Long, socketFileDescriptor: Int): String?
     private external fun nativeNextEgressRequest(handle: Long): String?
     private external fun nativeSubmitEgressSocket(handle: Long, requestId: Long, networkGeneration: Long, socketFileDescriptor: Int): String?
+    private external fun nativeUpdateNetworkGeneration(handle: Long, networkGeneration: Long): String?
     private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
     private external fun nativeDestroy(handle: Long)
