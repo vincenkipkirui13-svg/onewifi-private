@@ -176,7 +176,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (mut config, shutdown_rx, status) = {
+    let (mut config, shutdown_rx, status, egress_broker) = {
         let mut state = match instance.lock() {
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
@@ -194,7 +194,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         if state.stop_requested {
             if let Some(sender) = state.shutdown.take() { let _ = sender.send(()); }
         }
-        (config, shutdown_rx, status)
+        (config, shutdown_rx, status, Arc::clone(&state.egress_broker))
     };
 
     let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
@@ -282,12 +282,13 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
                 "Android UDP socket port does not match gateway configuration.",
             ));
         }
-        udp_listener::run_udp_listener_on_socket(
+        udp_listener::run_udp_listener_on_socket_with_egress(
             socket,
             registry,
             shutdown_rx,
             probe,
             Arc::clone(&status),
+            egress_broker,
         ).await
     });
 
