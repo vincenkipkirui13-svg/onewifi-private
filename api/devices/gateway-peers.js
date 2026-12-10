@@ -43,7 +43,23 @@ export default async function handler(req, res) {
         ORDER BY p.created_at ASC
         LIMIT 100
       `;
-      return json(res, 200, { peers, count: peers.length, vpnReady: false });
+      const revokedPeers = await sql`
+        SELECT p.id AS assignment_id, d.id AS device_id, d.public_key
+        FROM wireguard_peer_assignments p
+        JOIN registered_devices d ON d.id = p.remote_device_id AND d.owner_id = p.owner_id
+        WHERE p.owner_id = ${device.owner_id}
+          AND p.gateway_device_id = ${device.id}::uuid
+          AND p.status = 'revoked'
+          AND d.public_key IS NOT NULL
+        ORDER BY p.updated_at DESC
+        LIMIT 100
+      `;
+      return json(res, 200, {
+        peers,
+        count: peers.length,
+        revokedPeers,
+        vpnReady: false
+      });
     }
 
     // Do not trust a device-side assertion as proof that the native
