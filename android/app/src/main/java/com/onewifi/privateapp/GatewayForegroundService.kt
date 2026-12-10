@@ -21,6 +21,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import java.net.InetAddress
+import org.json.JSONObject
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -95,6 +97,7 @@ internal class GatewayForegroundService : Service() {
         var handle = 0L
         var pendingSocketFd = -1
         var networkMonitor: HomeGatewayNetworkMonitor? = null
+        var egressSocketJob: Job? = null
         try {
             check(!stopping.get()) { "Gateway start was cancelled." }
 
@@ -148,10 +151,17 @@ internal class GatewayForegroundService : Service() {
             networkMonitor.start()
             startLeaseMonitor(credential)
 
+            // Polling is deliberately bounded and idle until native authenticated
+            // UDP flows begin requesting sockets. Each returned descriptor is
+            // transferred once; rejected descriptors are closed here.
+            egressSocketJob = startEgressSocketWorker(handle)
+
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
             pendingSocketFd = -1
             val failure = NativeGatewayBridge.run(handle, socketFd)
+            egressSocketJob?.cancel()
+            egressSocketJob = null
             lastStatusMessage = if (failure.isNullOrBlank()) "Stopped" else "Failed — $failure"
             if (!failure.isNullOrBlank()) {
                 android.util.Log.e(TAG, "Native gateway stopped with an error: $failure")
@@ -160,6 +170,8 @@ internal class GatewayForegroundService : Service() {
             lastStatusMessage = "Failed — gateway engine could not start; check protected diagnostics."
             android.util.Log.e(TAG, "Gateway engine could not start or continue.", error)
         } finally {
+            egressSocketJob?.cancel()
+            egressSocketJob = null
             leaseJob?.cancel()
             leaseJob = null
             networkMonitor?.close()
@@ -295,6 +307,7 @@ internal class GatewayForegroundService : Service() {
         // The server lease is 90 seconds. Stop locally after 60 seconds without
         // a successful renewal so a stale bridge cannot outlive its lease.
         private const val MAX_HEARTBEAT_GAP_MS = 60_000L
+        private const val EGRESS_POLL_INTERVAL_MS = 75L
 
         @Volatile private var pendingConfig: String? = null
 
