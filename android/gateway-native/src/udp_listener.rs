@@ -16,6 +16,7 @@ use crate::udp_egress_broker::UdpEgressBroker;
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
+use tokio::task::JoinSet;
 
 use crate::multi_peer::{GatewayPacketResult, MultiPeerSessionRegistry};
 use crate::udp_probe::{has_probe_magic, parse_frame, registration_frame, response_frame, ProbeFrame};
@@ -26,6 +27,34 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 const MAX_UDP_PAYLOAD: usize = 1232;
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
+
+
+async fn perform_udp_egress(
+    broker: Arc<UdpEgressBroker>,
+    peer_public_key: String,
+    flow_id: u64,
+    remote: Ipv4Addr,
+    remote_port: u16,
+    local: Ipv4Addr,
+    local_port: u16,
+    payload: Vec<u8>,
+) -> Option<Vec<u8>> {
+    let destination = SocketAddr::V4(SocketAddrV4::new(remote, remote_port));
+    let fd = broker.request_socket(peer_public_key, flow_id, destination, 1).await.ok()?;
+    let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd.into_raw_fd()) };
+    std_socket.set_nonblocking(true).ok()?;
+    let egress = UdpSocket::from_std(std_socket).ok()?;
+    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
+    let exchange = async {
+        egress.send(&payload).await?;
+        let length = egress.recv(&mut response_payload).await?;
+        Ok::<usize, io::Error>(length)
+    };
+    let response_len = timeout(Duration::from_secs(5), exchange).await.ok()?.ok()?;
+    build_udp_reply(
+        remote, local, remote_port, local_port, &response_payload[..response_len],
+    )
+}
 
 fn parse_unfragmented_udp(
     packet: &[u8],
@@ -159,6 +188,7 @@ async fn run_udp_listener_inner(
         socket.send_to(&registration, config.verifier_endpoint).await?;
     }
     let mut receive_buffer = vec![0u8; MAX_DATAGRAM_SIZE];
+    let mut udp_egress_tasks: JoinSet<Option<Vec<u8>>> = JoinSet::new();
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -168,6 +198,15 @@ async fn run_udp_listener_inner(
                 runner_task.abort();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
+                if let Some(Ok(Some(response_packet))) = completed {
+                    if let Ok((endpoint, encrypted)) =
+                        registry.encapsulate_return_packet(&response_packet)
+                    {
+                        socket.send_to(&encrypted, endpoint).await?;
+                    }
+                }
             }
             outbound = stack_stream.next() => {
                 match outbound {
@@ -216,52 +255,24 @@ async fn run_udp_listener_inner(
                         }
                     }
                     GatewayPacketResult::DecapsulatedIpv4 { peer_public_key, packet, .. } => {
-                        // BoringTun authenticated this peer and the registry has
-                        // registered its exact reverse-flow owner. UDP egress uses
-                        // a connected socket bound to the selected physical Wi-Fi.
+                        // Authenticated UDP flows use bounded asynchronous tasks so
+                        // one slow DNS/server response cannot stall other family peers.
                         if packet.get(9) == Some(&17) {
                             if let Some(broker) = egress_broker.as_ref() {
-                                if let Some((local, remote, local_port, remote_port, payload)) =
-                                    parse_unfragmented_udp(&packet)
-                                {
-                                    if payload.len() <= MAX_UDP_PAYLOAD {
-                                        if let Ok(fd) = broker.request_socket(
-                                            peer_public_key,
-                                            NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed),
-                                            SocketAddr::V4(SocketAddrV4::new(remote, remote_port)),
-                                            1,
-                                        ).await {
-                                            let raw_fd = fd.into_raw_fd();
-                                            let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(raw_fd) };
-                                            if std_socket.set_nonblocking(true).is_ok() {
-                                                if let Ok(egress) = UdpSocket::from_std(std_socket) {
-                                                    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
-                                                    let exchange = async {
-                                                        egress.send(payload).await?;
-                                                        let length = egress.recv(&mut response_payload).await?;
-                                                        Ok::<usize, io::Error>(length)
-                                                    };
-                                                    if let Ok(Ok(response_len)) =
-                                                        timeout(Duration::from_secs(5), exchange).await
-                                                    {
-                                                        if let Some(response_packet) = build_udp_reply(
-                                                            remote, local, remote_port, local_port,
-                                                            &response_payload[..response_len],
-                                                        ) {
-                                                            if let Ok((endpoint, encrypted)) =
-                                                                registry.encapsulate_return_packet(&response_packet)
-                                                            {
-                                                                socket.send_to(&encrypted, endpoint).await?;
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
+                                if udp_egress_tasks.len() < MAX_PENDING_UDP_EGRESS {
+                                    if let Some((local, remote, local_port, remote_port, payload)) =
+                                        parse_unfragmented_udp(&packet)
+                                    {
+                                        if payload.len() <= MAX_UDP_PAYLOAD {
+                                            let broker = Arc::clone(broker);
+                                            let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
+                                            udp_egress_tasks.spawn(perform_udp_egress(
+                                                broker, peer_public_key, flow_id, remote, remote_port,
+                                                local, local_port, payload.to_vec(),
+                                            ));
                                         }
                                     }
                                 }
-                                // Invalid, oversized, unsupported, or unavailable
-                                // UDP egress is deliberately dropped.
                                 continue;
                             }
                         }
