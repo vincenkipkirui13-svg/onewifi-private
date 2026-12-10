@@ -420,4 +420,21 @@ mod tests {
         policy.authorize_outbound(PEER_A, A_IP, &udp, now).unwrap();
         assert_eq!(policy.len(), 2);
     }
+    #[test]
+    fn accepted_tcp_stream_requires_exact_live_peer_owned_tuple() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        let outbound = packet(6, A_IP, SERVER_IP, 51000, 443);
+        policy.authorize_outbound(PEER_A, A_IP, &outbound, now).unwrap();
+
+        assert!(policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51000, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_B, A_IP, SERVER_IP, 51000, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51001, 443, now));
+        assert!(!policy.owns_tcp_flow(PEER_A, B_IP, SERVER_IP, 51000, 443, now));
+
+        let expired = now + TCP_IDLE_TIMEOUT + Duration::from_secs(1);
+        assert!(!policy.owns_tcp_flow(PEER_A, A_IP, SERVER_IP, 51000, 443, expired));
+        assert!(policy.is_empty());
+    }
+
 }
