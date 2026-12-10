@@ -7,6 +7,7 @@ pub mod ipv4_ingress;
 pub mod flow_registry;
 pub mod tcp_admission;
 pub mod udp_egress;
+pub mod tcp_egress;
 
 pub fn build_tcp_udp_stack() -> std::io::Result<()> {
     let (_stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
@@ -376,8 +377,19 @@ mod tests {
         let upstream_task = tokio::spawn(async move {
             let (mut socket, _) = upstream.accept().await.unwrap();
             let mut request = [0u8; 64];
-            let length = socket.read(&mut request).await.unwrap();
-            socket.write_all(&request[..length]).await.unwrap();
+            socket.read_exact(&mut request[..b"onewifi-tcp-egress".len()]).await.unwrap();
+            socket.write_all(&request[..b"onewifi-tcp-egress".len()]).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+
+        let egress = TokioTcpStream::connect(upstream_address).await
+            .expect("connect through independent TCP egress socket");
+        let bridge_limits = crate::tcp_egress::TcpEgressLimits {
+            max_bytes_per_direction: 1024,
+            idle_timeout: Duration::from_secs(2),
+        };
+        let bridge_task = tokio::spawn(async move {
+            crate::tcp_egress::bridge_tcp_streams(peer_stream, egress, bridge_limits).await
         });
 
         let request = b"onewifi-tcp-egress";
@@ -386,31 +398,24 @@ mod tests {
             peer_isn + 1, Some(server_isn + 1), false, request,
         )).await.expect("inject peer TCP payload");
 
-        let mut peer_request = [0u8; 64];
-        let request_length = tokio::time::timeout(
-            Duration::from_secs(2), peer_stream.read(&mut peer_request),
-        ).await.expect("TCP stack did not deliver peer payload")
-            .expect("read peer TCP payload");
-        assert_eq!(&peer_request[..request_length], request);
+        let reply_packet = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let packet = stack_stream.next().await
+                    .expect("TCP stack output stream closed")
+                    .expect("valid emitted TCP packet");
+                let parsed = etherparse::PacketHeaders::from_ip_slice(&packet)
+                    .expect("parse emitted TCP packet");
+                if let Some(etherparse::TransportHeader::Tcp(header)) = parsed.transport {
+                    if header.source_port == server_port
+                        && header.destination_port == peer_port
+                        && matches!(parsed.payload, etherparse::PayloadSlice::Tcp(body) if body == request)
+                    {
+                        break packet;
+                    }
+                }
+            }
+        }).await.expect("bounded TCP egress response did not reach owning peer");
 
-        let mut egress = TokioTcpStream::connect(upstream_address).await
-            .expect("connect through independent TCP egress socket");
-        egress.write_all(&peer_request[..request_length]).await
-            .expect("forward peer bytes to upstream TCP socket");
-        let mut response = [0u8; 64];
-        let response_length = tokio::time::timeout(
-            Duration::from_secs(2), egress.read(&mut response),
-        ).await.expect("upstream TCP response timed out")
-            .expect("read upstream TCP response");
-        upstream_task.await.expect("upstream server task");
-
-        peer_stream.write_all(&response[..response_length]).await
-            .expect("inject upstream response into owning peer TCP stream");
-
-        let reply_packet = tokio::time::timeout(Duration::from_secs(2), stack_stream.next())
-            .await.expect("TCP stack did not emit peer reply")
-            .expect("stack output stream closed")
-            .expect("valid emitted TCP packet");
         let parsed = etherparse::PacketHeaders::from_ip_slice(&reply_packet)
             .expect("parse emitted TCP reply");
         match parsed.transport.expect("TCP response header") {
@@ -422,8 +427,13 @@ mod tests {
         }
         assert!(matches!(
             parsed.payload,
-            etherparse::PayloadSlice::Tcp(body) if body == &response[..response_length]
+            etherparse::PayloadSlice::Tcp(body) if body == request
         ));
+
+        upstream_task.await.expect("upstream echo task");
+        // The remote peer has not sent FIN, so the client-to-upstream half is
+        // still open. Stop the test bridge after verifying the returned data.
+        bridge_task.abort();
     }
 
 
