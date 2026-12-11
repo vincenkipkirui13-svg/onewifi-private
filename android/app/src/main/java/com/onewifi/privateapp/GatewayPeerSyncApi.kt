@@ -11,9 +11,9 @@ import java.net.URL
 /**
  * Retrieves the authenticated home gateway's pending peer queue.
  *
- * This is coordination only: receiving a peer record does not install a
- * WireGuard peer. The caller must not acknowledge installation until a
- * real gateway-side WireGuard server adapter confirms that operation.
+ * Queue records are untrusted coordination data. The foreground service
+ * validates each record, installs it through the live native listener, then
+ * completes the signed one-time receipt flow before the backend activates it.
  */
 class GatewayPeerSyncApi {
     suspend fun fetchPendingPeers(
