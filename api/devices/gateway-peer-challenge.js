@@ -30,51 +30,50 @@ export default async function handler(req, res) {
     const challengeId = randomUUID();
     const nonce = randomBytes(32).toString('base64url');
     const rows = await sql`
-      WITH invalidated AS (
-        UPDATE gateway_peer_installation_challenges
-        SET consumed_at = COALESCE(consumed_at, now())
-        WHERE assignment_id = ${assignmentId}::uuid
-          AND gateway_device_id = ${device.id}::uuid
-          AND consumed_at IS NULL
-        RETURNING challenge_id
-      ),
-      inserted AS (
-        INSERT INTO gateway_peer_installation_challenges (
-          challenge_id, owner_id, assignment_id, gateway_device_id,
-          remote_device_id, peer_public_key, assigned_address,
-          nonce_hash, expires_at
-        )
-        SELECT
-          ${challengeId}::uuid, p.owner_id, p.id, p.gateway_device_id,
-          p.remote_device_id, remote.public_key, p.assigned_address,
-          ${sha256Hex(nonce)}, now() + interval '2 minutes'
-        FROM wireguard_peer_assignments p
-        CROSS JOIN (SELECT count(*) FROM invalidated) AS prior_challenges
-        JOIN registered_devices remote
-          ON remote.id = p.remote_device_id AND remote.owner_id = p.owner_id
-        JOIN registered_devices gateway
-          ON gateway.id = p.gateway_device_id AND gateway.owner_id = p.owner_id
-        JOIN home_gateway_leases lease
-          ON lease.owner_id = p.owner_id AND lease.device_id = p.gateway_device_id
-        JOIN gateway_status status
-          ON status.owner_id = p.owner_id AND status.device_id = p.gateway_device_id
-        WHERE p.id = ${assignmentId}::uuid
-          AND p.owner_id = ${device.owner_id}
-          AND p.gateway_device_id = ${device.id}::uuid
-          AND p.status = 'pending_gateway_installation'
-          AND remote.status = 'active'
-          AND remote.public_key IS NOT NULL
-          AND gateway.status = 'active'
-          AND gateway.is_home_gateway = true
-          AND gateway.installation_signing_public_key IS NOT NULL
-          AND lease.status = 'active'
-          AND lease.lease_expires_at > now()
-          AND status.status = 'online'
-          AND status.last_heartbeat_at > now() - interval '90 seconds'
-        RETURNING challenge_id, assignment_id, gateway_device_id, remote_device_id,
-                  peer_public_key, assigned_address, expires_at
+      INSERT INTO gateway_peer_installation_challenges (
+        challenge_id, owner_id, assignment_id, gateway_device_id,
+        remote_device_id, peer_public_key, assigned_address,
+        nonce_hash, expires_at
       )
-      SELECT * FROM inserted
+      SELECT
+        ${challengeId}::uuid, p.owner_id, p.id, p.gateway_device_id,
+        p.remote_device_id, remote.public_key, p.assigned_address,
+        ${sha256Hex(nonce)}, now() + interval '2 minutes'
+      FROM wireguard_peer_assignments p
+      JOIN registered_devices remote
+        ON remote.id = p.remote_device_id AND remote.owner_id = p.owner_id
+      JOIN registered_devices gateway
+        ON gateway.id = p.gateway_device_id AND gateway.owner_id = p.owner_id
+      JOIN home_gateway_leases lease
+        ON lease.owner_id = p.owner_id AND lease.device_id = p.gateway_device_id
+      JOIN gateway_status status
+        ON status.owner_id = p.owner_id AND status.device_id = p.gateway_device_id
+      WHERE p.id = ${assignmentId}::uuid
+        AND p.owner_id = ${device.owner_id}
+        AND p.gateway_device_id = ${device.id}::uuid
+        AND p.status = 'pending_gateway_installation'
+        AND remote.status = 'active'
+        AND remote.public_key IS NOT NULL
+        AND gateway.status = 'active'
+        AND gateway.is_home_gateway = true
+        AND gateway.installation_signing_public_key IS NOT NULL
+        AND lease.status = 'active'
+        AND lease.lease_expires_at > now()
+        AND status.status = 'online'
+        AND status.last_heartbeat_at > now() - interval '90 seconds'
+      ON CONFLICT (assignment_id) WHERE consumed_at IS NULL
+      DO UPDATE SET
+        challenge_id = EXCLUDED.challenge_id,
+        owner_id = EXCLUDED.owner_id,
+        gateway_device_id = EXCLUDED.gateway_device_id,
+        remote_device_id = EXCLUDED.remote_device_id,
+        peer_public_key = EXCLUDED.peer_public_key,
+        assigned_address = EXCLUDED.assigned_address,
+        nonce_hash = EXCLUDED.nonce_hash,
+        expires_at = EXCLUDED.expires_at,
+        created_at = now()
+      RETURNING challenge_id, assignment_id, gateway_device_id, remote_device_id,
+                peer_public_key, assigned_address, expires_at
     `;
     if (!rows.length) {
       return json(res, 409, { issued: false, status: 'assignment_not_eligible', message: 'The assignment is not pending for this active gateway, or the gateway signing key/lease is unavailable.' });
