@@ -1,4 +1,4 @@
-//! Bounded multi-peer WireGuard session registry prototype.
+//! Bounded multi-peer WireGuard session registry.
 //!
 //! This module owns bounded BoringTun peer sessions and authenticates incoming
 //! datagrams. The shared UDP listener handles socket I/O; inner packets are not
@@ -15,7 +15,7 @@ use base64::Engine;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 
-pub const MAX_PROTOTYPE_PEERS: usize = 3;
+pub const MAX_GATEWAY_PEERS: usize = 16;
 const FIRST_PEER_IP: u32 = 0x0A4D0002; // 10.77.0.2
 const LAST_PEER_IP: u32 = 0x0A4D00FE;  // 10.77.0.254
 
@@ -77,8 +77,8 @@ impl MultiPeerSessionRegistry {
         peer_public_key_base64: &str,
         assigned_ip: &str,
     ) -> Result<(), String> {
-        if self.peers.len() >= MAX_PROTOTYPE_PEERS {
-            return Err("Prototype peer limit reached.".into());
+        if self.peers.len() >= MAX_GATEWAY_PEERS {
+            return Err("Gateway peer capacity reached.".into());
         }
         if self.peers.contains_key(peer_public_key_base64) {
             return Err("Peer is already registered.".into());
@@ -515,17 +515,22 @@ mod tests {
     }
 
     #[test]
-    fn prototype_peer_limit_is_enforced() {
+    fn gateway_peer_capacity_is_enforced() {
         let (gateway_private, _) = keypair(61);
-        let (_, peer_a) = keypair(62);
-        let (_, peer_b) = keypair(63);
-        let (_, peer_c) = keypair(64);
-        let (_, peer_d) = keypair(65);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-        registry.add_peer(&peer_a, "10.77.0.2").unwrap();
-        registry.add_peer(&peer_b, "10.77.0.3").unwrap();
-        registry.add_peer(&peer_c, "10.77.0.4").unwrap();
-        assert!(registry.add_peer(&peer_d, "10.77.0.5").is_err());
-        assert_eq!(registry.peer_count(), MAX_PROTOTYPE_PEERS);
+        for index in 0..MAX_GATEWAY_PEERS {
+            let (_, peer_public) = keypair(100 + index as u8);
+            let address = Ipv4Addr::from(0x0A4D0002u32 + index as u32).to_string();
+            registry.add_peer(&peer_public, &address).unwrap();
+        }
+        let (_, overflow_peer) = keypair(120);
+        let overflow_address = Ipv4Addr::from(
+            0x0A4D0002u32 + MAX_GATEWAY_PEERS as u32
+        ).to_string();
+        assert_eq!(
+            registry.add_peer(&overflow_peer, &overflow_address),
+            Err("Gateway peer capacity reached.".to_string())
+        );
+        assert_eq!(registry.peer_count(), MAX_GATEWAY_PEERS);
     }
 }
