@@ -128,7 +128,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
 
     if !(1024..=65535).contains(&parsed.bind_ip_port.port())
         || parsed.peers.is_empty()
-        || parsed.peers.len() > multi_peer::MAX_PROTOTYPE_PEERS
+        || parsed.peers.len() > multi_peer::MAX_GATEWAY_PEERS
     {
         return java_string(&mut env, "Gateway listener or peer settings are invalid.");
     }
