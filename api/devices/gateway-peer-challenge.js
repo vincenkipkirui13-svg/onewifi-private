@@ -1,0 +1,96 @@
+import { neon } from '@neondatabase/serverless';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { authenticateDevice } from '../_lib/device-auth.js';
+import { sha256Hex } from '../_lib/installation-receipt.js';
+
+const json = (res, status, body) => {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(body));
+};
+
+export default async function handler(req, res) {
+  if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
+  if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
+  try {
+    const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
+    const assignmentId = String(body.assignmentId || '');
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(assignmentId)) {
+      return json(res, 400, { error: 'A valid peer assignment ID is required.' });
+    }
+
+    const sql = neon(process.env.DATABASE_URL);
+    const device = await authenticateDevice(sql, req);
+    if (!device) return json(res, 401, { error: 'Device authentication failed.' });
+    if (device.status !== 'active' || !device.is_home_gateway) {
+      return json(res, 403, { error: 'Only the approved home gateway can request installation challenges.' });
+    }
+
+    const challengeId = randomUUID();
+    const nonce = randomBytes(32).toString('base64url');
+    const rows = await sql`
+      WITH invalidated AS (
+        UPDATE gateway_peer_installation_challenges
+        SET consumed_at = COALESCE(consumed_at, now())
+        WHERE assignment_id = ${assignmentId}::uuid
+          AND gateway_device_id = ${device.id}::uuid
+          AND consumed_at IS NULL
+      ),
+      inserted AS (
+        INSERT INTO gateway_peer_installation_challenges (
+          challenge_id, owner_id, assignment_id, gateway_device_id,
+          remote_device_id, peer_public_key, assigned_address,
+          nonce_hash, expires_at
+        )
+        SELECT
+          ${challengeId}::uuid, p.owner_id, p.id, p.gateway_device_id,
+          p.remote_device_id, remote.public_key, p.assigned_address,
+          ${sha256Hex(nonce)}, now() + interval '2 minutes'
+        FROM wireguard_peer_assignments p
+        JOIN registered_devices remote
+          ON remote.id = p.remote_device_id AND remote.owner_id = p.owner_id
+        JOIN registered_devices gateway
+          ON gateway.id = p.gateway_device_id AND gateway.owner_id = p.owner_id
+        JOIN home_gateway_leases lease
+          ON lease.owner_id = p.owner_id AND lease.device_id = p.gateway_device_id
+        JOIN gateway_status status
+          ON status.owner_id = p.owner_id AND status.device_id = p.gateway_device_id
+        WHERE p.id = ${assignmentId}::uuid
+          AND p.owner_id = ${device.owner_id}
+          AND p.gateway_device_id = ${device.id}::uuid
+          AND p.status = 'pending_gateway_installation'
+          AND remote.status = 'active'
+          AND remote.public_key IS NOT NULL
+          AND gateway.status = 'active'
+          AND gateway.is_home_gateway = true
+          AND gateway.installation_signing_public_key IS NOT NULL
+          AND lease.status = 'active'
+          AND lease.lease_expires_at > now()
+          AND status.status = 'online'
+          AND status.last_heartbeat_at > now() - interval '90 seconds'
+        RETURNING challenge_id, assignment_id, remote_device_id,
+                  peer_public_key, assigned_address, expires_at
+      )
+      SELECT * FROM inserted
+    `;
+    if (!rows.length) {
+      return json(res, 409, { issued: false, status: 'assignment_not_eligible', message: 'The assignment is not pending for this active gateway, or the gateway signing key/lease is unavailable.' });
+    }
+    return json(res, 200, {
+      issued: true,
+      algorithm: 'ES256',
+      challengeId: rows[0].challenge_id,
+      nonce,
+      assignmentId: rows[0].assignment_id,
+      remoteDeviceId: rows[0].remote_device_id,
+      peerPublicKey: rows[0].peer_public_key,
+      assignedAddress: rows[0].assigned_address,
+      expiresAt: rows[0].expires_at,
+      vpnReady: false
+    });
+  } catch (error) {
+    console.error('ONEWIFI installation challenge failed', error?.message || error);
+    return json(res, 500, { error: 'Could not issue a peer installation challenge.' });
+  }
+}
