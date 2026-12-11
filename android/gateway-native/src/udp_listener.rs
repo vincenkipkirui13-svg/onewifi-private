@@ -199,10 +199,13 @@ async fn run_udp_listener_inner(
     mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
     mut peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    // The authenticated WireGuard ingress now feeds a bounded userspace
-    // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
-    // that require an upstream socket remain unserved until Wi-Fi-bound socket
-    // integration is complete.
+    // Authenticated WireGuard ingress is admitted by the peer-bound flow
+    // policy. UDP payloads are sent through bounded Wi-Fi-bound socket tasks;
+    // TCP streams are accepted only for an admitted peer five-tuple and bridged
+    // through the same Android socket broker. Unsupported protocols, IPv6,
+    // fragments, stale network generations, and unowned return packets fail
+    // closed. End-to-end device tunnel and internet reachability still require
+    // real-network verification before vpnReady can be enabled.
     let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(64)
         .udp_buffer_size(8)
