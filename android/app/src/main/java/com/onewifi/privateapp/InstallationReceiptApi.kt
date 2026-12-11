@@ -32,6 +32,7 @@ internal class InstallationReceiptApi {
             challengeId = response.getString("challengeId"),
             nonce = response.getString("nonce"),
             assignmentId = response.getString("assignmentId"),
+            gatewayDeviceId = response.getString("gatewayDeviceId"),
             remoteDeviceId = response.getString("remoteDeviceId"),
             peerPublicKey = response.getString("peerPublicKey"),
             assignedAddress = response.getString("assignedAddress")
@@ -104,6 +105,7 @@ internal data class PeerInstallationChallenge(
     val challengeId: String,
     val nonce: String,
     val assignmentId: String,
+    val gatewayDeviceId: String,
     val remoteDeviceId: String,
     val peerPublicKey: String,
     val assignedAddress: String
@@ -116,6 +118,7 @@ internal class InstallationReceiptException(
 
 internal object InstallationReceiptPayload {
     fun canonical(challenge: PeerInstallationChallenge, gatewayDeviceId: String): String {
+        require(challenge.gatewayDeviceId == gatewayDeviceId) { "Installation challenge belongs to a different gateway." }
         val values = listOf(
             challenge.challengeId,
             challenge.nonce,
