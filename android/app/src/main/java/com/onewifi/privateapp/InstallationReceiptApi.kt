@@ -12,8 +12,8 @@ internal class InstallationReceiptApi {
         credential: String,
         publicKey: String
     ) {
-        post(serviceBaseUrl, "/api/devices/installation-key", credential,
-            JSONObject().put("publicKey", publicKey))
+        post(serviceBaseUrl, "/api/devices/gateway-peers", credential,
+            JSONObject().put("operation", "register_installation_key").put("publicKey", publicKey))
     }
 
     suspend fun requestChallenge(
@@ -23,9 +23,9 @@ internal class InstallationReceiptApi {
     ): PeerInstallationChallenge {
         val response = post(
             serviceBaseUrl,
-            "/api/devices/gateway-peer-challenge",
+            "/api/devices/gateway-peers",
             credential,
-            JSONObject().put("assignmentId", assignmentId)
+            JSONObject().put("operation", "issue_installation_challenge").put("assignmentId", assignmentId)
         )
         check(response.optBoolean("issued")) { "The server did not issue an installation challenge." }
         return PeerInstallationChallenge(
@@ -47,9 +47,10 @@ internal class InstallationReceiptApi {
     ) {
         val response = post(
             serviceBaseUrl,
-            "/api/devices/gateway-peer-receipt",
+            "/api/devices/gateway-peers",
             credential,
             JSONObject()
+                .put("operation", "submit_installation_receipt")
                 .put("challengeId", challenge.challengeId)
                 .put("assignmentId", challenge.assignmentId)
                 .put("nonce", challenge.nonce)
