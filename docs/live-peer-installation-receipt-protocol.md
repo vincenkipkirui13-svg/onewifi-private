@@ -4,13 +4,13 @@ Status: implemented in the current feature branch; database migration and full t
 
 ## End-to-end sequence
 
-1. The authenticated active home gateway fetches pending peer assignments.
+1. The authenticated active home gateway fetches pending peer assignments with `GET /api/devices/gateway-peers`; the same route accepts signed-installation POST operations selected by an explicit `operation` field.
 2. The Android foreground service waits until the Rust UDP listener reports that its socket is bound.
 3. Kotlin sends the peer key and assigned address to JNI. The Rust listener serially applies the peer to `MultiPeerSessionRegistry`; JNI returns only after the listener reports the result. A timeout is an unknown outcome, never success.
-4. The gateway creates a dedicated P-256 ECDSA signing key in Android Keystore. This key is separate from the WireGuard X25519 identity. The public SPKI key is registered through `POST /api/devices/installation-key`, authenticated with the gateway's device credential.
-5. After native installation succeeds, the service requests `POST /api/devices/gateway-peer-challenge` for that assignment. The server issues a random 256-bit nonce, stores only its SHA-256 hash, and binds the challenge to the authenticated gateway, owner, assignment, remote device, public WireGuard key, and assigned address. It expires after two minutes.
+4. The gateway creates a dedicated P-256 ECDSA signing key in Android Keystore. This key is separate from the WireGuard X25519 identity. The public SPKI key is registered through `POST /api/devices/gateway-peers` with `operation: register_installation_key`, authenticated with the gateway's device credential.
+5. After native installation succeeds, the service requests `POST /api/devices/gateway-peers` with `operation: issue_installation_challenge` for that assignment. The server issues a random 256-bit nonce, stores only its SHA-256 hash, and binds the challenge to the authenticated gateway, owner, assignment, remote device, public WireGuard key, and assigned address. It expires after two minutes.
 6. Android builds the exact newline-delimited, domain-separated `ONEWIFI_PEER_INSTALL_RECEIPT_V1` payload and signs it with `SHA256withECDSA`.
-7. The service posts the challenge ID, assignment ID, nonce, and signature to `POST /api/devices/gateway-peer-receipt`.
+7. The service posts the challenge ID, assignment ID, nonce, and signature to `POST /api/devices/gateway-peers` with `operation: submit_installation_receipt`.
 8. The server verifies the signature against the public key already registered to that gateway. A single conditional SQL statement consumes the challenge and activates only the exact pending assignment while the gateway lease and heartbeat are still valid and the remote device remains active.
 9. The remote peer configuration endpoint can return peer configuration only after the assignment becomes active.
 
