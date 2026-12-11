@@ -1,50 +1,44 @@
-# ONEWIFI live peer installation and receipt protocol
+# ONEWIFI live peer installation and signed receipt protocol
 
-Status: proposed design; not enabled in production.
+Status: implemented in the current feature branch; database migration and full test gates remain before deployment.
 
-## Problem
+## End-to-end sequence
 
-The gateway peer queue is intentionally read-only for installation acknowledgement. A gateway must not mark an assignment active merely because an HTTP client says it installed a peer. The current native registry supports bounded peer sessions and live revocation, but it has no live add-peer command from Kotlin.
+1. The authenticated active home gateway fetches pending peer assignments.
+2. The Android foreground service waits until the Rust UDP listener reports that its socket is bound.
+3. Kotlin sends the peer key and assigned address to JNI. The Rust listener serially applies the peer to `MultiPeerSessionRegistry`; JNI returns only after the listener reports the result. A timeout is an unknown outcome, never success.
+4. The gateway creates a dedicated P-256 ECDSA signing key in Android Keystore. This key is separate from the WireGuard X25519 identity. The public SPKI key is registered through `POST /api/devices/installation-key`, authenticated with the gateway's device credential.
+5. After native installation succeeds, the service requests `POST /api/devices/gateway-peer-challenge` for that assignment. The server issues a random 256-bit nonce, stores only its SHA-256 hash, and binds the challenge to the authenticated gateway, owner, assignment, remote device, public WireGuard key, and assigned address. It expires after two minutes.
+6. Android builds the exact newline-delimited, domain-separated `ONEWIFI_PEER_INSTALL_RECEIPT_V1` payload and signs it with `SHA256withECDSA`.
+7. The service posts the challenge ID, assignment ID, nonce, and signature to `POST /api/devices/gateway-peer-receipt`.
+8. The server verifies the signature against the public key already registered to that gateway. A single conditional SQL statement consumes the challenge and activates only the exact pending assignment while the gateway lease and heartbeat are still valid and the remote device remains active.
+9. The remote peer configuration endpoint can return peer configuration only after the assignment becomes active.
 
-## Required sequence
+## Database prerequisite
 
-1. The gateway authenticates with its existing device credential and fetches pending assignments.
-2. The gateway validates each assignment's UUIDs, canonical WireGuard public key, and reserved address. The API currently returns CIDR values such as `10.77.0.2/32`; the native registry receives only the host IPv4 address after strict `/32` parsing.
-3. Kotlin submits an add command to the running Rust listener. The listener—not the JNI enqueue operation—must call `MultiPeerSessionRegistry::add_peer`.
-4. The listener returns a bounded, explicit result. JNI must wait for that result with a deadline. A timeout is an unknown outcome, never success.
-5. Only after a positive listener result may the Android service request a one-time server challenge for that exact assignment.
-6. The service creates a receipt over a canonical, domain-separated payload containing protocol version, challenge nonce, assignment ID, gateway device ID, remote device ID, peer public key, assigned address, and installation result.
-7. The receipt must be signed by a dedicated gateway installation-signing key held by Android Keystore. It must not reuse the WireGuard X25519 private key as a signing key.
-8. The server verifies the signature against a public key registered to the authenticated gateway device, consumes the one-time challenge, and atomically changes only the matching pending assignment to `active`.
-9. The remote peer configuration endpoint may release configuration only after that transaction succeeds.
+Apply `migrations/007_gateway_peer_installation_receipts.sql` to the ONEWIFI Neon database before deploying the API changes. The migration adds the gateway signing public-key columns and one-time installation challenge table. It is not applied automatically by the application.
 
-## Security and correctness requirements
+## Security and correctness
 
-- The signing public key must be registered during authenticated gateway enrollment and bound to the gateway device row. A key supplied only alongside the receipt is not trusted.
-- Prefer a hardware-backed Android Keystore key where supported; record whether hardware backing is available. Define a documented software-backed fallback policy before release.
-- Challenge records must be short-lived, one-use, and bound to owner, gateway, assignment, remote device, public key, and address. Use a unique outstanding challenge per assignment or serialize challenge issuance.
-- The server must compare every signed field with the database row; it must never trust client-supplied ownership or status.
-- The update must be transactional and conditional on `status = 'pending_gateway_installation'`, the gateway lease being current, the remote device remaining active, and the assignment belonging to that gateway.
-- Duplicate receipts should return an idempotent already-active result only when the stored assignment and receipt identity match. A replay for a different assignment must fail.
-- Native add-peer must be idempotent only when both public key and assigned address match. A key/address mismatch is a hard error.
-- Revocation must cancel per-peer flows and prevent later installation acknowledgement from reactivating the revoked assignment.
-- Keep `vpnReady=false`. A successful peer registration is not proof of public endpoint reachability, tunnel establishment, DNS, IPv4/IPv6 routing, or end-to-end internet forwarding.
-- Do not log credentials, private keys, signing material, challenge secrets, or complete receipts.
+- The server never trusts a public key supplied only with a receipt; it uses the key registered against the authenticated gateway device.
+- The signing key is P-256 ECDSA in Android Keystore. Android Keystore backing may be hardware-backed or software-backed depending on the device; this protocol does not claim hardware attestation.
+- The challenge is random, short-lived, single-use, and bound to all assignment fields. A new challenge invalidates any previous outstanding challenge for that assignment.
+- The receipt signature binds protocol version, challenge ID, nonce, assignment ID, gateway ID, remote device ID, peer public key, assigned address, and the literal installation result.
+- The server checks the current gateway lease, fresh gateway heartbeat, active remote device, exact pending assignment, and unchanged gateway signing key during activation.
+- A matching duplicate receipt is idempotent after activation. Expired, replayed, mismatched, revoked, or stale-lease receipts cannot activate an assignment.
+- Native exact key/address retries are idempotent. A key/address mismatch is rejected.
+- Revocations are applied after pending additions in each polling cycle. Server-side activation independently requires the assignment to remain pending, so a revoked assignment cannot be reactivated by a stale receipt.
+- Credentials, private keys, signing material, nonces, and signatures are not logged.
+- `vpnReady` remains false. Peer installation acknowledgement is not proof of public endpoint reachability, tunnel establishment, DNS, IPv4/IPv6 routing, or end-to-end internet forwarding.
 
-## Implementation slices
+## Tests and release gates
 
-A. Add a bounded live add-peer command channel to `GatewayInstance` and `run_udp_listener_inner`, with request/response oneshot and a deadline. Keep revoke and add commands serialized in the listener's select loop.
-
-B. Expose `nativeAddPeer` through JNI and Kotlin. Parse `/32` at the API boundary and validate the canonical address again in Rust. Add native tests for success, duplicate key, duplicate address, invalid key/address, capacity, and add-after-revoke.
-
-C. Add a gateway installation-signing key lifecycle using Android Keystore, authenticated registration of its public key, and JVM tests for canonical receipt payloads.
-
-D. Add one-time server challenge and transactional receipt verification. Add API tests for invalid signature, expired/replayed challenge, changed assignment fields, revoked device, stale lease, duplicate receipt, and concurrent acknowledgement.
-
-E. Wire the service worker to perform A–D in order. A failure at any stage leaves the assignment pending and does not set `vpnReady`.
-
-F. Run full Android CI and API tests; only then open a PR for review. Do not merge or distribute an APK until the release gates are met.
+- Node tests cover canonical receipt payload generation, P-256 signature verification, altered payload rejection, malformed keys, and newline injection.
+- Android JVM tests cover exact payload field ordering and gateway binding.
+- Full Android CI must pass, including native Rust tests, arm64 build, APK assembly, and Android unit tests.
+- API integration tests against a disposable database are still required for expired/replayed challenges, stale leases, revoked devices, changed assignment fields, duplicate receipts, and concurrent acknowledgement.
+- Apply the migration before deploying these API routes. Keep PR #55 unmerged until the database integration tests and full Android CI pass.
 
 ## Important limitation
 
-A signed receipt proves that the registered gateway application key authorized the claim after its local native call returned success. It is not remote hardware attestation of Rust memory or proof that packets can traverse the internet. Product status and UI wording must reflect that distinction.
+A signed receipt proves that the registered gateway application key authorized the claim after its local native call returned success. It is not remote hardware attestation of Rust memory or proof that packets can traverse the internet.
