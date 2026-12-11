@@ -285,7 +285,10 @@ internal class GatewayForegroundService : Service() {
     private fun startPeerSyncWorker(handle: Long, credential: String): Job =
         serviceScope.launch(Dispatchers.IO) {
             val processedRevocations = mutableSetOf<String>()
-            val api = GatewayPeerSyncApi()
+            val queueApi = GatewayPeerSyncApi()
+            val receiptApi = InstallationReceiptApi()
+            val signingKeys = InstallationSigningKeyStore(this@GatewayForegroundService)
+            var signingPublicKey: String? = null
             var listenerReady = false
             while (isActive && !stopping.get()) {
                 try {
@@ -301,14 +304,41 @@ internal class GatewayForegroundService : Service() {
                         }
                     }
 
-                    val queue = api.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                    val publicKey = signingPublicKey ?: signingKeys.publicKeyBase64Url().also {
+                        receiptApi.registerSigningKey(ONEWIFI_SERVICE_URL, credential, it)
+                        signingPublicKey = it
+                    }
+                    val queue = queueApi.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
                     for (peer in queue.peers) {
                         if (!isActive || stopping.get()) break
                         try {
+                            // Native success is required before the server challenge is requested.
                             NativeGatewayBridge.addPeer(handle, peer.publicKey, peer.assignedAddress)
-                            android.util.Log.i(TAG, "A pending family peer was installed in the live native registry; server activation is still pending.")
+                            val challenge = receiptApi.requestChallenge(
+                                ONEWIFI_SERVICE_URL,
+                                credential,
+                                peer.assignmentId
+                            )
+                            check(
+                                challenge.assignmentId == peer.assignmentId &&
+                                challenge.remoteDeviceId == peer.deviceId &&
+                                challenge.peerPublicKey == peer.publicKey &&
+                                challenge.assignedAddress == peer.assignedAddress
+                            ) { "Server installation challenge does not match the pending peer." }
+                            val payload = InstallationReceiptPayload.canonical(
+                                challenge,
+                                challenge.gatewayDeviceId
+                            )
+                            val signature = signingKeys.signReceipt(payload)
+                            receiptApi.submitReceipt(
+                                ONEWIFI_SERVICE_URL,
+                                credential,
+                                challenge,
+                                signature
+                            )
+                            android.util.Log.i(TAG, "The signed installation receipt was accepted for a pending family peer.")
                         } catch (error: Exception) {
-                            android.util.Log.w(TAG, "Could not install a pending family peer yet; it will be retried.", error)
+                            android.util.Log.w(TAG, "Could not complete secure peer installation acknowledgement yet; it will be retried.", error)
                         }
                     }
 
