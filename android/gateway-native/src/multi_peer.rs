@@ -1,8 +1,9 @@
 //! Bounded multi-peer WireGuard session registry.
 //!
-//! This module owns bounded BoringTun peer sessions and authenticates incoming
-//! datagrams. The shared UDP listener handles socket I/O; inner packets are not
-//! forwarded to the internet in this stage.
+//! This module owns bounded BoringTun peer sessions, authenticates incoming
+//! datagrams, and tracks each peer's assigned IPv4 address and flow ownership.
+//! The shared UDP listener and Android socket broker perform the experimental
+//! TCP/UDP egress path. Full end-to-end reachability remains unverified.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
