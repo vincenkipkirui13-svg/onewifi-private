@@ -166,7 +166,7 @@ internal class GatewayForegroundService : Service() {
             // UDP flows begin requesting sockets. Each returned descriptor is
             // transferred once; rejected descriptors are closed here.
             egressSocketJob = startEgressSocketWorker(handle, networkGeneration)
-            peerRevocationJob = startPeerRevocationWorker(handle, credential)
+            peerRevocationJob = startPeerSyncWorker(handle, credential)
 
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
@@ -275,30 +275,57 @@ internal class GatewayForegroundService : Service() {
         }
 
     /**
-     * Reconciles owner-side device revocations while the native peer listener is
-     * active. Each assignment is attempted once per service run; failures are
-     * retried on the next poll. The native operation is idempotent.
+     * Installs pending peers only after the native listener reports that its
+     * UDP socket is bound. No server acknowledgement is sent in this stage:
+     * assignments remain pending until the signed receipt protocol is ready.
+     * Exact retries are safe because the native registry treats a matching
+     * key/address pair as idempotent. Revocations are applied last per poll so
+     * a concurrent revoke wins over an older pending-queue snapshot.
      */
-    private fun startPeerRevocationWorker(handle: Long, credential: String): Job =
+    private fun startPeerSyncWorker(handle: Long, credential: String): Job =
         serviceScope.launch(Dispatchers.IO) {
-            val processedAssignments = mutableSetOf<String>()
+            val processedRevocations = mutableSetOf<String>()
             val api = GatewayPeerSyncApi()
+            var listenerReady = false
             while (isActive && !stopping.get()) {
                 try {
+                    if (!listenerReady) {
+                        val status = NativeGatewayBridge.status(handle)
+                        if (status.startsWith("Failed") || status == "Stopped") {
+                            throw IllegalStateException("Native listener stopped before peer synchronization.")
+                        }
+                        listenerReady = status.startsWith("Listening")
+                        if (!listenerReady) {
+                            delay(PEER_REVOCATION_POLL_INTERVAL_MS)
+                            continue
+                        }
+                    }
+
                     val queue = api.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                    for (peer in queue.peers) {
+                        if (!isActive || stopping.get()) break
+                        try {
+                            NativeGatewayBridge.addPeer(handle, peer.publicKey, peer.assignedAddress)
+                            android.util.Log.i(TAG, "A pending family peer was installed in the live native registry; server activation is still pending.")
+                        } catch (error: Exception) {
+                            android.util.Log.w(TAG, "Could not install a pending family peer yet; it will be retried.", error)
+                        }
+                    }
+
+                    // Apply revocations after pending additions from this response.
                     for (revokedPeer in queue.revokedPeers) {
                         if (!isActive || stopping.get()) break
-                        if (!processedAssignments.add(revokedPeer.assignmentId)) continue
+                        if (!processedRevocations.add(revokedPeer.assignmentId)) continue
                         try {
                             NativeGatewayBridge.revokePeer(handle, revokedPeer.publicKey)
                             android.util.Log.i(TAG, "A revoked family peer was removed from the active gateway.")
                         } catch (error: Exception) {
-                            processedAssignments.remove(revokedPeer.assignmentId)
+                            processedRevocations.remove(revokedPeer.assignmentId)
                             android.util.Log.w(TAG, "Could not apply a peer revocation yet; it will be retried.", error)
                         }
                     }
                 } catch (error: Exception) {
-                    android.util.Log.w(TAG, "Peer revocation reconciliation is temporarily unavailable.", error)
+                    android.util.Log.w(TAG, "Peer installation/revocation reconciliation is temporarily unavailable.", error)
                 }
                 delay(PEER_REVOCATION_POLL_INTERVAL_MS)
             }
