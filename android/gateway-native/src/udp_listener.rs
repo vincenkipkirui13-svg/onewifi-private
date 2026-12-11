@@ -169,7 +169,7 @@ pub async fn run_udp_listener_on_socket(
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let (_add_tx, add_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (_add_tx, add_rx) = tokio::sync::mpsc::channel(16);
     run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx, add_rx).await
 }
 
