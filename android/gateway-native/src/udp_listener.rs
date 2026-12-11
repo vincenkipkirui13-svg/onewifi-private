@@ -130,6 +130,12 @@ fn build_udp_reply(
 }
 
 
+pub struct PeerAddCommand {
+    pub public_key: String,
+    pub assigned_address: String,
+    pub reply: std::sync::mpsc::Sender<Result<(), String>>,
+}
+
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
     pub secret: [u8; 32],
@@ -163,7 +169,8 @@ pub async fn run_udp_listener_on_socket(
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx).await
+    let (_add_tx, add_rx) = tokio::sync::mpsc::unbounded_channel();
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx, add_rx).await
 }
 
 /// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
@@ -175,8 +182,9 @@ pub async fn run_udp_listener_on_socket_with_egress(
     status: Arc<AtomicU8>,
     broker: Arc<UdpEgressBroker>,
     peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    peer_additions: tokio::sync::mpsc::UnboundedReceiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations).await
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations, peer_additions).await
 }
 
 async fn run_udp_listener_inner(
@@ -187,6 +195,7 @@ async fn run_udp_listener_inner(
     status: Arc<AtomicU8>,
     egress_broker: Option<Arc<UdpEgressBroker>>,
     mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut peer_additions: tokio::sync::mpsc::UnboundedReceiver<PeerAddCommand>,
 ) -> io::Result<()> {
     // The authenticated WireGuard ingress now feeds a bounded userspace
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
@@ -236,6 +245,12 @@ async fn run_udp_listener_inner(
                 tcp_egress_tasks.abort_all();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            addition = peer_additions.recv(), if !peer_additions.is_closed() => {
+                if let Some(command) = addition {
+                    let result = registry.add_peer(&command.public_key, &command.assigned_address);
+                    let _ = command.reply.send(result);
+                }
             }
             revoked = peer_revocations.recv(), if !peer_revocations.is_closed() => {
                 if let Some(peer_public_key) = revoked {
