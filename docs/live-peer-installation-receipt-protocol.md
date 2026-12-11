@@ -36,7 +36,7 @@ Apply `migrations/007_gateway_peer_installation_receipts.sql` to the ONEWIFI Neo
 - Node tests cover canonical receipt payload generation, P-256 signature verification, altered payload rejection, malformed keys, and newline injection.
 - Android JVM tests cover exact payload field ordering and gateway binding.
 - Full Android CI must pass, including native Rust tests, arm64 build, APK assembly, and Android unit tests.
-- Disposable Neon SQL integration checks have exercised challenge replacement, exact activation, duplicate/replay rejection, expired challenges, stale leases, revoked assignments, and a concurrent receipt-activation versus gateway-handover race. In the race test, activation acquired the per-owner advisory lock first, then handover completed and left the old gateway's assignment revoked under the new gateway lease. Full HTTP-handler integration tests and the opposite lock ordering (handover/revocation winning before activation) remain required.
+- Disposable Neon SQL integration checks have exercised challenge replacement, exact activation, duplicate/replay rejection, expired challenges, stale leases, revoked assignments, and both per-owner advisory-lock race orderings. When activation acquired the lock first, the subsequent handover revoked the old gateway's assignment. When handover acquired the lock first, the receipt activation returned no rows, left the challenge unconsumed, and kept the assignment revoked. Full HTTP-handler integration tests remain required.
 - Apply the migration before deploying these API routes. Keep PR #55 unmerged until the database integration tests and full Android CI pass.
 
 ## Important limitation
