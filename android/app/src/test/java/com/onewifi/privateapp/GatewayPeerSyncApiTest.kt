@@ -35,10 +35,30 @@ class GatewayPeerSyncApiTest {
     @Test
     fun rejectsMalformedPendingPeerAndAcceptsValidReservedAddress() {
         val queue = api.parseQueueResponse(
-            """{"peers":[{"assignment_id":"11111111-1111-4111-8111-111111111111","device_id":"22222222-2222-4222-8222-222222222222","device_name":"Family phone","public_key":"$key","assigned_address":"10.77.0.2/32"},{"assignment_id":"bad","device_id":"bad","device_name":"x","public_key":"$key","assigned_address":"192.168.1.2/32"}]}"""
+            """{"peers":[{"assignment_id":"11111111-1111-4111-8111-111111111111","device_id":"22222222-2222-4222-8222-222222222222","device_name":"Family phone","public_key":"$key","assigned_address":"10.77.0.2/32","assignment_status":"pending_gateway_installation"},{"assignment_id":"bad","device_id":"bad","device_name":"x","public_key":"$key","assigned_address":"192.168.1.2/32","assignment_status":"active"}]}"""
         )
         assertEquals(1, queue.peers.size)
         assertEquals("10.77.0.2/32", queue.peers.single().assignedAddress)
+        assertEquals("pending_gateway_installation", queue.peers.single().assignmentStatus)
+        assertEquals(1, queue.rejectedCount)
+    }
+
+    @Test
+    fun acceptsActiveAssignmentsForGatewayRestartRecovery() {
+        val queue = api.parseQueueResponse(
+            """{\"peers\":[{\"assignment_id\":\"11111111-1111-4111-8111-111111111111\",\"device_id\":\"22222222-2222-4222-8222-222222222222\",\"device_name\":\"Family phone\",\"public_key\":\"$key\",\"assigned_address\":\"10.77.0.2/32\",\"assignment_status\":\"active\"}]}"""
+        )
+        assertEquals(1, queue.peers.size)
+        assertEquals("active", queue.peers.single().assignmentStatus)
+        assertFalse(queue.vpnReady)
+    }
+
+    @Test
+    fun rejectsUnknownAssignmentStates() {
+        val queue = api.parseQueueResponse(
+            """{\"peers\":[{\"assignment_id\":\"11111111-1111-4111-8111-111111111111\",\"device_id\":\"22222222-2222-4222-8222-222222222222\",\"device_name\":\"Family phone\",\"public_key\":\"$key\",\"assigned_address\":\"10.77.0.2/32\",\"assignment_status\":\"revoked\"}]}"""
+        )
+        assertTrue(queue.peers.isEmpty())
         assertEquals(1, queue.rejectedCount)
     }
 
