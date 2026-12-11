@@ -4,6 +4,7 @@ import { generateKeyPairSync, sign } from 'node:crypto';
 import { createGatewayPeerChallengeHandler } from '../api/_lib/gateway-peer-challenge-handler.js';
 import { createGatewayPeerReceiptHandler } from '../api/_lib/gateway-peer-receipt-handler.js';
 import { createInstallationKeyHandler } from '../api/_lib/installation-key-handler.js';
+import { createGatewayPeerQueueHandler } from '../api/_lib/gateway-peer-queue-handler.js';
 import { installationReceiptPayload, sha256Hex } from '../api/_lib/installation-receipt.js';
 
 const UUID = '3d2d70d7-0b86-4e5d-8c34-1a8c6bb49f40';
@@ -317,5 +318,62 @@ test('receipt handler rejects an expired challenge and a stale assignment', asyn
     assert.equal(staleRes.statusCode, 409);
     assert.equal(staleRes.body.acknowledged, false);
     assert.equal(staleFake.calls.length, 2);
+  } finally { restore(); }
+});
+
+
+test('gateway peer queue restores active assignments as well as pending assignments', async () => {
+  const restore = withDatabaseUrl();
+  try {
+    const activePeer = {
+      assignment_id: ASSIGNMENT,
+      assigned_address: '10.77.0.2/32',
+      assignment_status: 'active',
+      device_id: REMOTE,
+      device_name: 'Family phone',
+      public_key: PEER_KEY
+    };
+    const pendingPeer = {
+      ...activePeer,
+      assignment_id: UUID,
+      assigned_address: '10.77.0.3/32',
+      assignment_status: 'pending_gateway_installation'
+    };
+    const revokedPeer = {
+      assignment_id: '5e2f95f0-0d4e-4c58-bb19-bf6eae2ecb0d',
+      device_id: REMOTE,
+      public_key: PEER_KEY
+    };
+    const fake = fakeNeon([[{ id: GATEWAY }], [pendingPeer, activePeer], [revokedPeer]]);
+    const handler = createGatewayPeerQueueHandler({
+      neonClient: fake.client,
+      authenticate: async () => gateway
+    });
+    const res = responseRecorder();
+    await handler({ method: 'GET', headers: {} }, res);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.body.peers.length, 2);
+    assert.deepEqual(res.body.peers.map(peer => peer.assignment_status), [
+      'pending_gateway_installation',
+      'active'
+    ]);
+    assert.equal(res.body.revokedPeers.length, 1);
+    assert.equal(res.body.vpnReady, false);
+    assert.ok(fake.calls[1].query.includes("p.status IN ('pending_gateway_installation', 'active')"));
+  } finally { restore(); }
+});
+
+test('gateway peer queue refuses stale gateway presence before returning assignments', async () => {
+  const restore = withDatabaseUrl();
+  try {
+    const fake = fakeNeon([[]]);
+    const handler = createGatewayPeerQueueHandler({
+      neonClient: fake.client,
+      authenticate: async () => gateway
+    });
+    const res = responseRecorder();
+    await handler({ method: 'GET', headers: {} }, res);
+    assert.equal(res.statusCode, 409);
+    assert.equal(fake.calls.length, 1);
   } finally { restore(); }
 });
