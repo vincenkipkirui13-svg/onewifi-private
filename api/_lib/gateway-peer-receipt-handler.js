@@ -1,10 +1,14 @@
-import { neon } from '@neondatabase/serverless';
 import { authenticateDevice } from './device-auth.js';
 import {
   sha256Hex,
   installationReceiptPayload,
   verifyInstallationReceipt
 } from './installation-receipt.js';
+
+const defaultNeonClient = async (url) => {
+  const { neon } = await import('@neondatabase/serverless');
+  return neon(url);
+};
 
 const json = (res, status, body) => {
   res.statusCode = status;
@@ -13,7 +17,7 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export function createGatewayPeerReceiptHandler({ neonClient = neon, authenticate = authenticateDevice } = {}) {
+export function createGatewayPeerReceiptHandler({ neonClient = defaultNeonClient, authenticate = authenticateDevice } = {}) {
   return async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
@@ -30,7 +34,7 @@ export function createGatewayPeerReceiptHandler({ neonClient = neon, authenticat
       return json(res, 400, { acknowledged: false, error: 'Receipt fields are malformed.' });
     }
 
-    const sql = neonClient(process.env.DATABASE_URL);
+    const sql = await neonClient(process.env.DATABASE_URL);
     const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
