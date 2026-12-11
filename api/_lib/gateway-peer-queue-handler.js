@@ -1,4 +1,3 @@
-import { neon } from '@neondatabase/serverless';
 import { authenticateDevice } from './device-auth.js';
 
 const json = (res, status, body) => {
@@ -8,13 +7,19 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export default async function handler(req, res) {
+const defaultNeonClient = async (url) => {
+  const { neon } = await import('@neondatabase/serverless');
+  return neon(url);
+};
+
+export function createGatewayPeerQueueHandler({ neonClient = defaultNeonClient, authenticate = authenticateDevice } = {}) {
+  return async function handler(req, res) {
   if (!['GET', 'POST'].includes(req.method)) return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
 
   try {
-    const sql = neon(process.env.DATABASE_URL);
-    const device = await authenticateDevice(sql, req);
+    const sql = await neonClient(process.env.DATABASE_URL);
+    const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
       return json(res, 403, { error: 'Only the approved home gateway can manage pending peers.' });
@@ -75,4 +80,7 @@ export default async function handler(req, res) {
     console.error('ONEWIFI gateway peer sync failed', error?.message || error);
     return json(res, 500, { error: 'Could not synchronize gateway peers.' });
   }
+  };
 }
+
+export default createGatewayPeerQueueHandler();
