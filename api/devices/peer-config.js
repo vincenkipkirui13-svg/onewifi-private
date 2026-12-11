@@ -128,6 +128,9 @@ export default async function handler(req, res) {
       FROM wireguard_peer_assignments p
       JOIN registered_devices g ON g.id = p.gateway_device_id AND g.owner_id = p.owner_id
       JOIN gateway_status s ON s.device_id = g.id AND s.owner_id = g.owner_id
+      JOIN home_gateway_leases lease
+        ON lease.owner_id = g.owner_id AND lease.device_id = g.id
+       AND lease.status = 'active' AND lease.lease_expires_at > now()
       WHERE p.remote_device_id = ${device.id}::uuid
         AND p.owner_id = ${device.owner_id}
         AND p.status = 'active'
