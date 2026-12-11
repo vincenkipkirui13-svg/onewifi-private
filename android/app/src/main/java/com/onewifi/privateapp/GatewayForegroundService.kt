@@ -304,9 +304,10 @@ internal class GatewayForegroundService : Service() {
                         }
                     }
 
-                    val publicKey = signingPublicKey ?: signingKeys.publicKeyBase64Url().also {
-                        receiptApi.registerSigningKey(ONEWIFI_SERVICE_URL, credential, it)
-                        signingPublicKey = it
+                    if (signingPublicKey == null) {
+                        val newPublicKey = signingKeys.publicKeyBase64Url()
+                        receiptApi.registerSigningKey(ONEWIFI_SERVICE_URL, credential, newPublicKey)
+                        signingPublicKey = newPublicKey
                     }
                     val queue = queueApi.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
                     for (peer in queue.peers) {
