@@ -27,6 +27,9 @@ export default async function handler(req, res) {
         SELECT g.id
         FROM registered_devices g
         JOIN gateway_status s ON s.device_id = g.id AND s.owner_id = g.owner_id
+        JOIN home_gateway_leases lease
+          ON lease.owner_id = g.owner_id AND lease.device_id = g.id
+         AND lease.status = 'active' AND lease.lease_expires_at > now()
         WHERE g.owner_id = ${device.owner_id}
           AND g.is_home_gateway = true
           AND g.status = 'active'
@@ -67,6 +70,9 @@ export default async function handler(req, res) {
           SELECT g.id, g.owner_id
           FROM registered_devices g
           JOIN gateway_status s ON s.device_id = g.id AND s.owner_id = g.owner_id
+          JOIN home_gateway_leases lease
+            ON lease.owner_id = g.owner_id AND lease.device_id = g.id
+           AND lease.status = 'active' AND lease.lease_expires_at > now()
           CROSS JOIN owner_lock
           WHERE g.id = ${gateways[0].id}::uuid
             AND g.status = 'active'
