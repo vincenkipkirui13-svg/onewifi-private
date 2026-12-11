@@ -359,6 +359,7 @@ test('gateway peer queue restores active assignments as well as pending assignme
     ]);
     assert.equal(res.body.revokedPeers.length, 1);
     assert.equal(res.body.vpnReady, false);
+    assert.ok(fake.calls[0].query.includes('home_gateway_leases'));
     assert.ok(fake.calls[1].query.includes("p.status IN ('pending_gateway_installation', 'active')"));
   } finally { restore(); }
 });
