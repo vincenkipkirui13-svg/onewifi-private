@@ -213,7 +213,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             registry
         },
         Err(_) => {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; }
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway private key is invalid.");
         }
@@ -227,7 +227,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     }
 
     if std_socket.set_nonblocking(true).is_err() {
-        if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+        if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
         status.store(4, Ordering::Release);
         return java_string(&mut env, "Could not prepare the home UDP socket.");
     }
@@ -240,7 +240,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     {
         Ok(runtime) => runtime,
         Err(_) => {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Could not create the native gateway runtime.");
         }
@@ -251,7 +251,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
             Ok(layer) => layer,
             Err(_) => {
-                if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+                if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
                 status.store(4, Ordering::Release);
                 return java_string(&mut env, "Could not initialize native gateway logging.");
             }
@@ -304,7 +304,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         ).await
     });
 
-    if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+    if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
     match result {
         Ok(()) => {
             status_after_run.store(3, Ordering::Release);
