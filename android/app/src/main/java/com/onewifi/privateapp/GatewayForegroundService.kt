@@ -314,8 +314,14 @@ internal class GatewayForegroundService : Service() {
                     for (peer in queue.peers) {
                         if (!isActive || stopping.get()) break
                         try {
-                            // Native success is required before the server challenge is requested.
+                            // Reinstall active assignments into a fresh native registry after
+                            // service/process restarts. Only new pending assignments need a
+                            // signed receipt to transition the backend state to active.
                             NativeGatewayBridge.addPeer(handle, peer.publicKey, peer.assignedAddress)
+                            if (peer.assignmentStatus == "active") {
+                                android.util.Log.i(TAG, "An active family peer was restored to the native gateway after reconciliation.")
+                                continue
+                            }
                             val challenge = receiptApi.requestChallenge(
                                 ONEWIFI_SERVICE_URL,
                                 credential,
@@ -344,7 +350,7 @@ internal class GatewayForegroundService : Service() {
                         }
                     }
 
-                    // Apply revocations after pending additions from this response.
+                    // Apply revocations after active-peer restoration and pending additions.
                     for (revokedPeer in queue.revokedPeers) {
                         if (!isActive || stopping.get()) break
                         if (!processedRevocations.add(revokedPeer.assignmentId)) continue
