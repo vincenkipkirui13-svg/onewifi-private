@@ -33,7 +33,7 @@ struct GatewayInstance {
     status: Arc<AtomicU8>,
     egress_broker: Arc<UdpEgressBroker>,
     peer_revoke_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
-    peer_add_tx: Option<tokio::sync::mpsc::UnboundedSender<udp_listener::PeerAddCommand>>,
+    peer_add_tx: Option<tokio::sync::mpsc::Sender<udp_listener::PeerAddCommand>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -195,7 +195,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (peer_revoke_tx, peer_revoke_rx) = tokio::sync::mpsc::unbounded_channel();
-        let (peer_add_tx, peer_add_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (peer_add_tx, peer_add_rx) = tokio::sync::mpsc::channel(16);
         state.peer_revoke_tx = Some(peer_revoke_tx);
         state.peer_add_tx = Some(peer_add_tx);
         let status = Arc::clone(&state.status);
@@ -439,12 +439,12 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeAdd
         Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
     };
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-    if sender.send(udp_listener::PeerAddCommand {
+    if sender.try_send(udp_listener::PeerAddCommand {
         public_key: peer,
         assigned_address: address,
         reply: reply_tx,
     }).is_err() {
-        return java_string(&mut env, "Gateway listener is not accepting peer installations.");
+        return java_string(&mut env, "Gateway peer command queue is full or the listener is stopped.");
     }
     match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
         Ok(Ok(())) => null_mut(),
