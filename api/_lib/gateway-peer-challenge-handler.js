@@ -10,7 +10,8 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export default async function handler(req, res) {
+export function createGatewayPeerChallengeHandler({ neonClient = neon, authenticate = authenticateDevice, makeRandomBytes = randomBytes, makeRandomUUID = randomUUID } = {}) {
+  return async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
   try {
@@ -20,15 +21,15 @@ export default async function handler(req, res) {
       return json(res, 400, { error: 'A valid peer assignment ID is required.' });
     }
 
-    const sql = neon(process.env.DATABASE_URL);
-    const device = await authenticateDevice(sql, req);
+    const sql = neonClient(process.env.DATABASE_URL);
+    const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
       return json(res, 403, { error: 'Only the approved home gateway can request installation challenges.' });
     }
 
-    const challengeId = randomUUID();
-    const nonce = randomBytes(32).toString('base64url');
+    const challengeId = makeRandomUUID();
+    const nonce = makeRandomBytes(32).toString('base64url');
     const rows = await sql`
       INSERT INTO gateway_peer_installation_challenges (
         challenge_id, owner_id, assignment_id, gateway_device_id,
@@ -95,4 +96,7 @@ export default async function handler(req, res) {
     console.error('ONEWIFI installation challenge failed', error?.message || error);
     return json(res, 500, { error: 'Could not issue a peer installation challenge.' });
   }
+  };
 }
+
+export default createGatewayPeerChallengeHandler();
