@@ -1,7 +1,11 @@
-import { neon } from '@neondatabase/serverless';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { authenticateDevice } from './device-auth.js';
 import { sha256Hex } from './installation-receipt.js';
+
+const defaultNeonClient = async (url) => {
+  const { neon } = await import('@neondatabase/serverless');
+  return neon(url);
+};
 
 const json = (res, status, body) => {
   res.statusCode = status;
@@ -10,7 +14,7 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export function createGatewayPeerChallengeHandler({ neonClient = neon, authenticate = authenticateDevice, makeRandomBytes = randomBytes, makeRandomUUID = randomUUID } = {}) {
+export function createGatewayPeerChallengeHandler({ neonClient = defaultNeonClient, authenticate = authenticateDevice, makeRandomBytes = randomBytes, makeRandomUUID = randomUUID } = {}) {
   return async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
@@ -21,7 +25,7 @@ export function createGatewayPeerChallengeHandler({ neonClient = neon, authentic
       return json(res, 400, { error: 'A valid peer assignment ID is required.' });
     }
 
-    const sql = neonClient(process.env.DATABASE_URL);
+    const sql = await neonClient(process.env.DATABASE_URL);
     const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
