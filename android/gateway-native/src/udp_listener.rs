@@ -182,7 +182,7 @@ pub async fn run_udp_listener_on_socket_with_egress(
     status: Arc<AtomicU8>,
     broker: Arc<UdpEgressBroker>,
     peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
-    peer_additions: tokio::sync::mpsc::UnboundedReceiver<PeerAddCommand>,
+    peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
     run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations, peer_additions).await
 }
@@ -195,7 +195,7 @@ async fn run_udp_listener_inner(
     status: Arc<AtomicU8>,
     egress_broker: Option<Arc<UdpEgressBroker>>,
     mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
-    mut peer_additions: tokio::sync::mpsc::UnboundedReceiver<PeerAddCommand>,
+    mut peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
     // The authenticated WireGuard ingress now feeds a bounded userspace
     // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
