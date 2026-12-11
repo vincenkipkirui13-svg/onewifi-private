@@ -276,11 +276,12 @@ internal class GatewayForegroundService : Service() {
 
     /**
      * Installs pending peers only after the native listener reports that its
-     * UDP socket is bound. No server acknowledgement is sent in this stage:
-     * assignments remain pending until the signed receipt protocol is ready.
-     * Exact retries are safe because the native registry treats a matching
-     * key/address pair as idempotent. Revocations are applied last per poll so
-     * a concurrent revoke wins over an older pending-queue snapshot.
+     * UDP socket is bound. A peer is acknowledged server-side only after the
+     * native registry confirms the exact key/address pair and the gateway
+     * signs a fresh, assignment-bound challenge with its Android Keystore key.
+     * Exact native retries are idempotent. Revocations are applied after the
+     * queue additions, and vpnReady remains false until end-to-end forwarding
+     * is independently verified.
      */
     private fun startPeerSyncWorker(handle: Long, credential: String): Job =
         serviceScope.launch(Dispatchers.IO) {
