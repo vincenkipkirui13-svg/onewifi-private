@@ -1,8 +1,10 @@
-//! Shared UDP socket for the ONEWIFI home gateway.
+//! Shared UDP socket and bounded userspace packet path for the ONEWIFI home gateway.
 //!
 //! The listener authenticates WireGuard datagrams, injects validated IPv4
-//! packets into a bounded userspace stack, and encrypts only authorized reverse
-//! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
+//! packets into the bounded stack, and brokers TCP/UDP egress through Android
+//! sockets bound to the selected physical home Wi-Fi. Unsupported IPv6,
+//! ICMP, fragmented UDP, and unapproved flows remain fail-closed. End-to-end
+//! tunnel and internet forwarding are not yet independently verified.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream};
@@ -130,6 +132,12 @@ fn build_udp_reply(
 }
 
 
+pub struct PeerAddCommand {
+    pub public_key: String,
+    pub assigned_address: String,
+    pub reply: std::sync::mpsc::Sender<Result<(), String>>,
+}
+
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
     pub secret: [u8; 32],
@@ -163,7 +171,8 @@ pub async fn run_udp_listener_on_socket(
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx).await
+    let (_add_tx, add_rx) = tokio::sync::mpsc::channel(16);
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx, add_rx).await
 }
 
 /// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
@@ -175,8 +184,9 @@ pub async fn run_udp_listener_on_socket_with_egress(
     status: Arc<AtomicU8>,
     broker: Arc<UdpEgressBroker>,
     peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations).await
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations, peer_additions).await
 }
 
 async fn run_udp_listener_inner(
@@ -187,11 +197,15 @@ async fn run_udp_listener_inner(
     status: Arc<AtomicU8>,
     egress_broker: Option<Arc<UdpEgressBroker>>,
     mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    // The authenticated WireGuard ingress now feeds a bounded userspace
-    // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
-    // that require an upstream socket remain unserved until Wi-Fi-bound socket
-    // integration is complete.
+    // Authenticated WireGuard ingress is admitted by the peer-bound flow
+    // policy. UDP payloads are sent through bounded Wi-Fi-bound socket tasks;
+    // TCP streams are accepted only for an admitted peer five-tuple and bridged
+    // through the same Android socket broker. Unsupported protocols, IPv6,
+    // fragments, stale network generations, and unowned return packets fail
+    // closed. End-to-end device tunnel and internet reachability still require
+    // real-network verification before vpnReady can be enabled.
     let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(64)
         .udp_buffer_size(8)
@@ -236,6 +250,21 @@ async fn run_udp_listener_inner(
                 tcp_egress_tasks.abort_all();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            addition = peer_additions.recv(), if !peer_additions.is_closed() => {
+                if let Some(command) = addition {
+                    // A timed-out JNI caller may retry after the listener already
+                    // applied the command. Treat only an exact key/address match as success.
+                    let result = if registry.peer_owns_address(
+                        &command.public_key,
+                        &command.assigned_address,
+                    ) {
+                        Ok(())
+                    } else {
+                        registry.add_peer(&command.public_key, &command.assigned_address)
+                    };
+                    let _ = command.reply.send(result);
+                }
             }
             revoked = peer_revocations.recv(), if !peer_revocations.is_closed() => {
                 if let Some(peer_public_key) = revoked {
@@ -559,6 +588,65 @@ mod tests {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
         (STANDARD.encode(private.to_bytes()), STANDARD.encode(public.as_bytes()))
+    }
+
+    async fn submit_peer_add(
+        sender: &tokio::sync::mpsc::Sender<PeerAddCommand>,
+        public_key: String,
+        assigned_address: String,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        sender.send(PeerAddCommand {
+            public_key,
+            assigned_address,
+            reply: reply_tx,
+        }).await.map_err(|_| "listener command channel closed".to_string())?;
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .map_err(|_| "peer command response task failed".to_string())?
+            .map_err(|_| "peer command response timed out".to_string())?
+    }
+
+    #[tokio::test]
+    async fn live_peer_add_command_acknowledges_only_registry_results_and_retries_exact_pairs() {
+        let (gateway_private, _) = keypair(101);
+        let (_, peer_a) = keypair(102);
+        let (_, peer_b) = keypair(103);
+        let registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (revoke_tx, revoke_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (add_tx, add_rx) = tokio::sync::mpsc::channel(16);
+        let status = Arc::new(AtomicU8::new(0));
+        let listener = tokio::spawn(run_udp_listener_inner(
+            socket,
+            registry,
+            shutdown_rx,
+            None,
+            Arc::clone(&status),
+            None,
+            revoke_rx,
+            add_rx,
+        ));
+
+        timeout(Duration::from_secs(2), async {
+            while status.load(Ordering::Acquire) != 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("listener must become ready before accepting peer commands");
+
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        // JNI may time out after the listener has applied the operation.
+        // An exact retry must therefore be idempotent.
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.3".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b.clone(), "10.77.0.2".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, "not-a-wireguard-key".into(), "10.77.0.4".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b, "10.77.0.255".into()).await.is_err());
+
+        drop(revoke_tx);
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
     }
 
     #[tokio::test]

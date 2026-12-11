@@ -1,8 +1,9 @@
-//! Bounded, dependency-free flow ownership policy for the future gateway router.
+//! Bounded, dependency-free flow ownership policy for the gateway packet path.
 //!
-//! This module does not open sockets, perform NAT, or forward packets. It records
-//! which authenticated peer initiated a TCP/UDP IPv4 flow and authorizes only
-//! matching reverse packets to return to that same peer.
+//! The policy records which authenticated peer initiated a TCP/UDP IPv4 flow
+//! and authorizes only matching reverse packets to return to that same peer.
+//! Socket creation and the experimental egress/NAT boundary live in the shared
+//! UDP listener and Android socket broker; end-to-end reachability is unverified.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;

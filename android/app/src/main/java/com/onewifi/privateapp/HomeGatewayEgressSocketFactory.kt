@@ -13,10 +13,10 @@ import java.net.Socket
 internal data class BoundHomeGatewayEgressSocket(val fileDescriptor: Int, val network: Network)
 
 /**
- * Creates one outbound socket at a time on the selected physical home Wi-Fi.
- * The returned descriptor belongs to the caller until JNI accepts it. Native
- * code must adopt and close it exactly once. The native packet stack does not
- * yet request or consume these descriptors.
+ * Creates outbound TCP/UDP sockets on the selected validated physical home
+ * Wi-Fi. The returned descriptor is handed to the native egress broker; once
+ * JNI accepts it, Rust owns the descriptor and closes it exactly once.
+ * Sockets are rejected if the selected Wi-Fi or active network has changed.
  */
 internal class HomeGatewayEgressSocketFactory(context: Context) {
     private val connectivityManager =

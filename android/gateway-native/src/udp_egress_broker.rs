@@ -1,9 +1,9 @@
-//! Bounded JNI hand-off for Wi-Fi-bound UDP egress sockets.
+//! Bounded JNI hand-off for Wi-Fi-bound TCP/UDP egress sockets.
 //!
-//! The native packet loop requests a connected UDP socket from Android. Kotlin
-//! polls requests, creates the socket on the selected physical Wi-Fi, and
-//! submits its duplicated descriptor. This module owns every accepted FD and
-//! rejects stale generations, duplicate completions, and unbounded work.
+//! The native packet loop requests a connected TCP or UDP socket from Android.
+//! Kotlin polls requests, creates the socket on the selected physical Wi-Fi,
+//! and submits its duplicated descriptor. This module owns every accepted FD
+//! and rejects stale generations, duplicate completions, and unbounded work.
 
 use std::collections::HashMap;
 use std::io;
@@ -91,7 +91,7 @@ impl UdpEgressBroker {
         destination: SocketAddr, network_generation: u64,
     ) -> io::Result<OwnedFd> {
         if peer_public_key.is_empty() || peer_public_key.len() > 128 || flow_id == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP flow owner."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid egress flow owner."));
         }
         if network_generation != self.network_generation.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::NetworkDown, "Home Wi-Fi generation changed."));
@@ -115,7 +115,7 @@ impl UdpEgressBroker {
             let peer_count = pending.values()
                 .filter(|entry| entry.peer_public_key == peer_public_key).count();
             if pending.len() >= MAX_PENDING_UDP_EGRESS || peer_count >= MAX_PENDING_PER_PEER {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP egress capacity reached."));
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Egress capacity reached."));
             }
             pending.insert(request_id, Pending {
                 peer_public_key: peer_public_key.clone(),
@@ -147,7 +147,7 @@ impl UdpEgressBroker {
             Ok(Err(_)) => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP socket request was cancelled.")),
             Err(_) => {
                 if let Ok(mut pending) = self.pending.lock() { pending.remove(&request_id); }
-                Err(io::Error::new(io::ErrorKind::TimedOut, "Android UDP socket request timed out."))
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Android egress socket request timed out."))
             }
         }
     }

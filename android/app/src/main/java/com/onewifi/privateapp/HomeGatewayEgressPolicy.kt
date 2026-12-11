@@ -4,7 +4,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
-/** Fail-closed destination policy for future gateway egress sockets. */
+/** Fail-closed destination policy for experimental TCP/UDP gateway egress sockets. */
 internal object HomeGatewayEgressPolicy {
     fun validate(address: InetAddress, port: Int) {
         require(port in 1..65535) { "Egress destination port is invalid." }
@@ -35,8 +35,12 @@ internal object HomeGatewayEgressPolicy {
         if (a == 169 && b == 254) return false
         if (a == 172 && b in 16..31) return false
         if (a == 192 && (b == 0 || b == 168)) return false
+        // Documentation, deprecated relay-anycast, and other special-use blocks.
+        if (a == 192 && b == 88 && c == 99) return false
         if (a == 198 && (b == 18 || b == 19)) return false
         if (a == 203 && b == 0 && c == 113) return false
+        // The remaining 240/4 block is reserved for future use and broadcast.
+        if (a >= 240) return false
         if (a == 198 && b == 51 && c == 100) return false
         return true
     }
