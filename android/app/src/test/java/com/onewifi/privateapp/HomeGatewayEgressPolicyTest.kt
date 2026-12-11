@@ -14,7 +14,7 @@ class HomeGatewayEgressPolicyTest {
     @Test fun rejectsPrivateLocalAndSpecialIpv4Ranges() {
         val blocked = listOf("10.0.0.1", "172.16.0.1", "192.168.1.1", "127.0.0.1",
             "169.254.1.1", "100.64.0.1", "198.18.0.1", "224.0.0.1", "0.0.0.0",
-            "255.255.255.255", "192.0.2.1", "198.51.100.1", "203.0.113.1")
+            "255.255.255.255", "192.0.2.1", "192.88.99.1", "198.51.100.1", "203.0.113.1", "240.0.0.1")
         blocked.forEach { address ->
             assertFalse("$address must be blocked", HomeGatewayEgressPolicy.isPublicUnicast(InetAddress.getByName(address)))
         }
