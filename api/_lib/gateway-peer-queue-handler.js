@@ -26,11 +26,14 @@ export function createGatewayPeerQueueHandler({ neonClient = defaultNeonClient, 
     }
 
     const gateway = await sql`
-      SELECT id FROM gateway_status
-      WHERE owner_id = ${device.owner_id}
-        AND device_id = ${device.id}::uuid
-        AND status = 'online'
-        AND last_heartbeat_at > now() - interval '90 seconds'
+      SELECT status.id FROM gateway_status status
+      JOIN home_gateway_leases lease
+        ON lease.owner_id = status.owner_id AND lease.device_id = status.device_id
+       AND lease.status = 'active' AND lease.lease_expires_at > now()
+      WHERE status.owner_id = ${device.owner_id}
+        AND status.device_id = ${device.id}::uuid
+        AND status.status = 'online'
+        AND status.last_heartbeat_at > now() - interval '90 seconds'
       LIMIT 1
     `;
     if (!gateway.length) return json(res, 409, { error: 'Gateway presence is stale. Send a heartbeat before syncing peers.' });
