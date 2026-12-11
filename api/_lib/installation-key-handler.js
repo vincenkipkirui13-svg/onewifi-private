@@ -9,7 +9,8 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export default async function handler(req, res) {
+export function createInstallationKeyHandler({ neonClient = neon, authenticate = authenticateDevice } = {}) {
+  return async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
   try {
@@ -19,8 +20,8 @@ export default async function handler(req, res) {
       return json(res, 400, { error: 'A valid P-256 installation signing public key is required.' });
     }
 
-    const sql = neon(process.env.DATABASE_URL);
-    const device = await authenticateDevice(sql, req);
+    const sql = neonClient(process.env.DATABASE_URL);
+    const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
       return json(res, 403, { error: 'Only the approved home gateway can register an installation signing key.' });
@@ -57,4 +58,7 @@ export default async function handler(req, res) {
     console.error('ONEWIFI installation key registration failed', error?.message || error);
     return json(res, 500, { error: 'Could not register the installation signing key.' });
   }
+  };
 }
+
+export default createInstallationKeyHandler();
