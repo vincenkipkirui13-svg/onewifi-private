@@ -13,7 +13,8 @@ const json = (res, status, body) => {
   res.end(JSON.stringify(body));
 };
 
-export default async function handler(req, res) {
+export function createGatewayPeerReceiptHandler({ neonClient = neon, authenticate = authenticateDevice } = {}) {
+  return async function handler(req, res) {
   if (req.method !== 'POST') return json(res, 405, { error: 'Method not allowed' });
   if (!process.env.DATABASE_URL) return json(res, 503, { error: 'Database is not configured.' });
   try {
@@ -29,8 +30,8 @@ export default async function handler(req, res) {
       return json(res, 400, { acknowledged: false, error: 'Receipt fields are malformed.' });
     }
 
-    const sql = neon(process.env.DATABASE_URL);
-    const device = await authenticateDevice(sql, req);
+    const sql = neonClient(process.env.DATABASE_URL);
+    const device = await authenticate(sql, req);
     if (!device) return json(res, 401, { error: 'Device authentication failed.' });
     if (device.status !== 'active' || !device.is_home_gateway) {
       return json(res, 403, { error: 'Only the approved home gateway can submit installation receipts.' });
@@ -161,4 +162,7 @@ export default async function handler(req, res) {
     console.error('ONEWIFI installation receipt failed', error?.message || error);
     return json(res, 500, { acknowledged: false, error: 'Could not verify the peer installation receipt.' });
   }
+  };
 }
+
+export default createGatewayPeerReceiptHandler();
