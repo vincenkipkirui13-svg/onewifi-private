@@ -48,6 +48,7 @@ export default async function handler(req, res) {
           p.remote_device_id, remote.public_key, p.assigned_address,
           ${sha256Hex(nonce)}, now() + interval '2 minutes'
         FROM wireguard_peer_assignments p
+        CROSS JOIN (SELECT count(*) FROM invalidated) AS prior_challenges
         JOIN registered_devices remote
           ON remote.id = p.remote_device_id AND remote.owner_id = p.owner_id
         JOIN registered_devices gateway
