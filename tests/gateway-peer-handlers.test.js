@@ -62,7 +62,7 @@ test('challenge handler rejects malformed assignment IDs before database access'
 test('challenge handler issues a short-lived nonce and stores only its hash', async () => {
   const restore = withDatabaseUrl();
   try {
-    const fake = fakeNeon([{
+    const fake = fakeNeon([[{
       challenge_id: UUID,
       assignment_id: ASSIGNMENT,
       gateway_device_id: GATEWAY,
@@ -70,7 +70,7 @@ test('challenge handler issues a short-lived nonce and stores only its hash', as
       peer_public_key: PEER_KEY,
       assigned_address: '10.77.0.2/32',
       expires_at: '2026-12-11T17:00:00.000Z'
-    }]);
+    }]]);
     const handler = createGatewayPeerChallengeHandler({
       neonClient: fake.client,
       authenticate: async () => gateway,
@@ -127,7 +127,7 @@ test('installation-key handler registers a valid P-256 public key for an active 
   try {
     const pair = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
     const publicKey = pair.publicKey.export({ format: 'der', type: 'spki' }).toString('base64url');
-    const fake = fakeNeon([{ installation_signing_key_registered_at: '2026-12-11T17:00:00.000Z' }]);
+    const fake = fakeNeon([[{ installation_signing_key_registered_at: '2026-12-11T17:00:00.000Z' }]]);
     const handler = createInstallationKeyHandler({
       neonClient: fake.client,
       authenticate: async () => gateway
