@@ -1,6 +1,8 @@
 import { neon } from '@neondatabase/serverless';
 import { authenticateDevice } from '../_lib/device-auth.js';
 
+const MAX_GATEWAY_PEERS = 16;
+
 const json = (res, status, body) => {
   res.statusCode = status;
   res.setHeader('Content-Type', 'application/json');
@@ -56,10 +58,16 @@ export default async function handler(req, res) {
       }
 
       const rows = await sql`
-        WITH gateway AS (
+        WITH owner_lock AS MATERIALIZED (
+          SELECT pg_advisory_xact_lock(
+            hashtextextended('onewifi-home-gateway:' || ${device.owner_id}, 0)
+          )
+        ),
+        gateway AS (
           SELECT g.id, g.owner_id
           FROM registered_devices g
           JOIN gateway_status s ON s.device_id = g.id AND s.owner_id = g.owner_id
+          CROSS JOIN owner_lock
           WHERE g.id = ${gateways[0].id}::uuid
             AND g.status = 'active'
             AND g.is_home_gateway = true
@@ -71,7 +79,12 @@ export default async function handler(req, res) {
           SELECT ('10.77.0.' || candidate.host || '/32')::cidr AS address
           FROM generate_series(2, 254) AS candidate(host)
           CROSS JOIN gateway
-          WHERE NOT EXISTS (
+          WHERE (
+            SELECT count(*) FROM wireguard_peer_assignments existing
+            WHERE existing.gateway_device_id = gateway.id
+              AND existing.status <> 'revoked'
+          ) < ${MAX_GATEWAY_PEERS}
+            AND NOT EXISTS (
             SELECT 1 FROM wireguard_peer_assignments p
             WHERE p.gateway_device_id = gateway.id
               AND p.assigned_address = ('10.77.0.' || candidate.host || '/32')::cidr
