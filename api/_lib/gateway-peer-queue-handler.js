@@ -32,13 +32,13 @@ export default async function handler(req, res) {
 
     if (req.method === 'GET') {
       const peers = await sql`
-        SELECT p.id AS assignment_id, p.assigned_address, d.id AS device_id,
-               d.device_name, d.public_key, p.created_at
+        SELECT p.id AS assignment_id, p.assigned_address, p.status AS assignment_status,
+               d.id AS device_id, d.device_name, d.public_key, p.created_at
         FROM wireguard_peer_assignments p
         JOIN registered_devices d ON d.id = p.remote_device_id AND d.owner_id = p.owner_id
         WHERE p.owner_id = ${device.owner_id}
           AND p.gateway_device_id = ${device.id}::uuid
-          AND p.status = 'pending_gateway_installation'
+          AND p.status IN ('pending_gateway_installation', 'active')
           AND d.status = 'active'
         ORDER BY p.created_at ASC
         LIMIT 100
@@ -62,16 +62,13 @@ export default async function handler(req, res) {
       });
     }
 
-    // Do not trust a device-side assertion as proof that the native
-    // WireGuard peer was installed. The native engine currently supports a
-    // bounded multi-peer prototype, but it is not wired to this queue and
-    // has no authenticated installation receipt. Keep acknowledgement
-    // disabled until that receipt is implemented and independently verified.
+    // Unknown POST operations remain fail-closed. New peer activation must
+    // use the dedicated signed installation-receipt handler.
     return json(res, 409, {
       acknowledged: false,
       status: 'gateway_installation_unverified',
       vpnReady: false,
-      message: 'Peer installation cannot be acknowledged until the gateway engine reports a verified installation.'
+      message: 'Unknown peer operation; use the signed installation-receipt protocol.'
     });
 
   } catch (error) {
