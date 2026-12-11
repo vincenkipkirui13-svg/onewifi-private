@@ -13,8 +13,7 @@ import java.security.spec.ECGenParameterSpec
  * Dedicated P-256 receipt-signing identity. It is separate from the
  * WireGuard X25519 key and is never exported as private key material.
  */
-internal class InstallationSigningKeyStore(context: Context) {
-    private val appContext = context.applicationContext
+internal class InstallationSigningKeyStore {
 
     @Synchronized
     fun publicKeyBase64Url(): String {
