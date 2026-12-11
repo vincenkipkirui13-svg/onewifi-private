@@ -287,7 +287,7 @@ internal class GatewayForegroundService : Service() {
             val processedRevocations = mutableSetOf<String>()
             val queueApi = GatewayPeerSyncApi()
             val receiptApi = InstallationReceiptApi()
-            val signingKeys = InstallationSigningKeyStore(this@GatewayForegroundService)
+            val signingKeys = InstallationSigningKeyStore()
             var signingPublicKey: String? = null
             var listenerReady = false
             while (isActive && !stopping.get()) {
