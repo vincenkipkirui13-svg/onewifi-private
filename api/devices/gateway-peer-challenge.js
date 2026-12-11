@@ -36,6 +36,7 @@ export default async function handler(req, res) {
         WHERE assignment_id = ${assignmentId}::uuid
           AND gateway_device_id = ${device.id}::uuid
           AND consumed_at IS NULL
+        RETURNING challenge_id
       ),
       inserted AS (
         INSERT INTO gateway_peer_installation_challenges (
