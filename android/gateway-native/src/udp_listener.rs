@@ -1,8 +1,10 @@
-//! Shared UDP socket for the ONEWIFI home gateway.
+//! Shared UDP socket and bounded userspace packet path for the ONEWIFI home gateway.
 //!
 //! The listener authenticates WireGuard datagrams, injects validated IPv4
-//! packets into a bounded userspace stack, and encrypts only authorized reverse
-//! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
+//! packets into the bounded stack, and brokers TCP/UDP egress through Android
+//! sockets bound to the selected physical home Wi-Fi. Unsupported IPv6,
+//! ICMP, fragmented UDP, and unapproved flows remain fail-closed. End-to-end
+//! tunnel and internet forwarding are not yet independently verified.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream};
