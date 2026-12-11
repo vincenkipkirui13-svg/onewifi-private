@@ -585,6 +585,65 @@ mod tests {
         (STANDARD.encode(private.to_bytes()), STANDARD.encode(public.as_bytes()))
     }
 
+    async fn submit_peer_add(
+        sender: &tokio::sync::mpsc::Sender<PeerAddCommand>,
+        public_key: String,
+        assigned_address: String,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        sender.send(PeerAddCommand {
+            public_key,
+            assigned_address,
+            reply: reply_tx,
+        }).await.map_err(|_| "listener command channel closed".to_string())?;
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .map_err(|_| "peer command response task failed".to_string())?
+            .map_err(|_| "peer command response timed out".to_string())?
+    }
+
+    #[tokio::test]
+    async fn live_peer_add_command_acknowledges_only_registry_results_and_retries_exact_pairs() {
+        let (gateway_private, _) = keypair(101);
+        let (_, peer_a) = keypair(102);
+        let (_, peer_b) = keypair(103);
+        let registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (revoke_tx, revoke_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (add_tx, add_rx) = tokio::sync::mpsc::channel(16);
+        let status = Arc::new(AtomicU8::new(0));
+        let listener = tokio::spawn(run_udp_listener_inner(
+            socket,
+            registry,
+            shutdown_rx,
+            None,
+            Arc::clone(&status),
+            None,
+            revoke_rx,
+            add_rx,
+        ));
+
+        timeout(Duration::from_secs(2), async {
+            while status.load(Ordering::Acquire) != 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("listener must become ready before accepting peer commands");
+
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        // JNI may time out after the listener has applied the operation.
+        // An exact retry must therefore be idempotent.
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.3".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b.clone(), "10.77.0.2".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, "not-a-wireguard-key".into(), "10.77.0.4".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b, "10.77.0.255".into()).await.is_err());
+
+        drop(revoke_tx);
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
     #[tokio::test]
     async fn shared_listener_completes_wireguard_handshake_and_stops_cleanly() {
         let (gateway_private, gateway_public) = keypair(81);
