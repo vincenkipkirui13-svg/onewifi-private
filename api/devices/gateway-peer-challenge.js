@@ -69,7 +69,7 @@ export default async function handler(req, res) {
           AND lease.lease_expires_at > now()
           AND status.status = 'online'
           AND status.last_heartbeat_at > now() - interval '90 seconds'
-        RETURNING challenge_id, assignment_id, remote_device_id,
+        RETURNING challenge_id, assignment_id, gateway_device_id, remote_device_id,
                   peer_public_key, assigned_address, expires_at
       )
       SELECT * FROM inserted
@@ -83,6 +83,7 @@ export default async function handler(req, res) {
       challengeId: rows[0].challenge_id,
       nonce,
       assignmentId: rows[0].assignment_id,
+      gatewayDeviceId: rows[0].gateway_device_id,
       remoteDeviceId: rows[0].remote_device_id,
       peerPublicKey: rows[0].peer_public_key,
       assignedAddress: rows[0].assigned_address,
