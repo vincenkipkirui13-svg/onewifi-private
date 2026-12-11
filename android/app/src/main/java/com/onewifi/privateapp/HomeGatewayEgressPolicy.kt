@@ -4,7 +4,7 @@ import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
-/** Fail-closed destination policy for future gateway egress sockets. */
+/** Fail-closed destination policy for experimental TCP/UDP gateway egress sockets. */
 internal object HomeGatewayEgressPolicy {
     fun validate(address: InetAddress, port: Int) {
         require(port in 1..65535) { "Egress destination port is invalid." }
