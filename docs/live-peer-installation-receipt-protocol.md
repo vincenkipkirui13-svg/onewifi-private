@@ -28,6 +28,7 @@ Apply `migrations/007_gateway_peer_installation_receipts.sql` to the ONEWIFI Neo
 - The server checks the current gateway lease, fresh gateway heartbeat, active remote device, exact pending assignment, and unchanged gateway signing key during activation.
 - A matching duplicate receipt is idempotent after activation. Expired, replayed, mismatched, revoked, or stale-lease receipts cannot activate an assignment.
 - Native exact key/address retries are idempotent. A key/address mismatch is rejected.
+- Gateway capacity is bounded to sixteen peers in the native registry and the peer-assignment API. Assignment allocation takes the same per-owner advisory lock used by gateway handover, then checks capacity before allocating an address, so concurrent enrollment cannot overfill the active gateway.
 - Revocations are applied after active-peer restoration and pending additions in each polling cycle. Server-side activation independently requires the assignment to remain pending, so a revoked assignment cannot be reactivated by a stale receipt.
 - The reconciliation queue includes only active or pending assignments whose remote device is still active; revoked assignments are returned separately for native removal.
 - Credentials, private keys, signing material, nonces, and signatures are not logged.
@@ -36,7 +37,7 @@ Apply `migrations/007_gateway_peer_installation_receipts.sql` to the ONEWIFI Neo
 ## Tests and release gates
 
 - Node tests cover canonical receipt payload generation, P-256 signature verification, altered payload rejection, malformed keys, and newline injection. Injectable handler contract tests use a mocked Neon client; they are not full live HTTP/database integration tests.
-- Android JVM tests cover queue validation, active-assignment restart recovery, rejection of unknown assignment states, exact payload field ordering, and gateway binding.
+- Android JVM tests cover queue validation, active-assignment restart recovery, rejection of unknown assignment states, exact payload field ordering, and gateway binding. Node handler contract tests cover active/pending reconciliation responses and stale gateway rejection.
 - Android JVM tests cover exact payload field ordering and gateway binding.
 - Full Android CI must pass on the final PR head, including native Rust tests, arm64 build, APK assembly, and Android unit tests. Run #488 passed on commit `6fbd8b6`; subsequent documentation and restart-recovery commits need a fresh pass.
 - Disposable Neon SQL integration checks have exercised challenge replacement, exact activation, duplicate/replay rejection, expired challenges, stale leases, revoked assignments, both per-owner advisory-lock handover race orderings, and a concurrent remote-device revocation race. When activation acquired the lock first, the subsequent handover revoked the old gateway's assignment. When handover acquired the lock first, receipt activation returned no rows and left the challenge unconsumed. When device revocation acquired the lock first, receipt activation also returned no rows; the remote device and assignment remained revoked and the challenge remained unconsumed. Full HTTP-handler integration tests remain required.
