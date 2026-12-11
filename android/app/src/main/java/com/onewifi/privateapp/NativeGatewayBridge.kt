@@ -86,10 +86,11 @@ internal object NativeGatewayBridge {
         require(assignedAddress.endsWith("/32")) { "Peer address must be a reserved /32 address." }
         val hostAddress = assignedAddress.removeSuffix("/32")
         val octets = hostAddress.split(".")
-        require(octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 } &&
-            octets[0] == "10" && octets[1] == "77" && octets[2] == "0" &&
-            octets[3].toIntOrNull() in 2..254 &&
-            octets[3] == octets[3].toInt().toString()) {
+        val host = octets.getOrNull(3)?.toIntOrNull() ?: -1
+        require(octets.size == 4 && octets.all { part ->
+            part.toIntOrNull()?.let { it in 0..255 } == true
+        } && octets[0] == "10" && octets[1] == "77" && octets[2] == "0" &&
+            host in 2..254 && octets[3] == host.toString()) {
             "Peer address is outside the reserved ONEWIFI pool."
         }
         val error = nativeAddPeer(handle, peerPublicKey, hostAddress)
