@@ -90,10 +90,16 @@ export default async function handler(req, res) {
     // One atomic statement consumes the challenge and conditionally activates
     // only the exact pending assignment while the same gateway lease is live.
     const activated = await sql`
-      WITH claimed AS (
+      WITH owner_lock AS MATERIALIZED (
+        SELECT pg_advisory_xact_lock(
+          hashtextextended('onewifi-home-gateway:' || ${device.owner_id}, 0)
+        )
+      ),
+      claimed AS (
         UPDATE gateway_peer_installation_challenges c
         SET consumed_at = now(), receipt_hash = ${receiptHash}
-        FROM wireguard_peer_assignments p
+        FROM owner_lock
+        CROSS JOIN wireguard_peer_assignments p
         JOIN registered_devices remote
           ON remote.id = p.remote_device_id AND remote.owner_id = p.owner_id
         JOIN registered_devices gateway
