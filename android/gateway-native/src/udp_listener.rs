@@ -248,7 +248,16 @@ async fn run_udp_listener_inner(
             }
             addition = peer_additions.recv(), if !peer_additions.is_closed() => {
                 if let Some(command) = addition {
-                    let result = registry.add_peer(&command.public_key, &command.assigned_address);
+                    // A timed-out JNI caller may retry after the listener already
+                    // applied the command. Treat only an exact key/address match as success.
+                    let result = if registry.peer_owns_address(
+                        &command.public_key,
+                        &command.assigned_address,
+                    ) {
+                        Ok(())
+                    } else {
+                        registry.add_peer(&command.public_key, &command.assigned_address)
+                    };
                     let _ = command.reply.send(result);
                 }
             }
