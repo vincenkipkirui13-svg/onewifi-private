@@ -77,6 +77,25 @@ internal object NativeGatewayBridge {
         check(error == null) { error ?: "Native gateway rejected the UDP socket." }
     }
 
+    fun addPeer(handle: Long, peerPublicKey: String, assignedAddress: String) {
+        requireLibrary()
+        require(handle != 0L) { "Gateway engine handle is invalid." }
+        require(peerPublicKey.length == 44 && peerPublicKey.endsWith("=")) {
+            "Peer public key is invalid."
+        }
+        require(assignedAddress.endsWith("/32")) { "Peer address must be a reserved /32 address." }
+        val hostAddress = assignedAddress.removeSuffix("/32")
+        val octets = hostAddress.split(".")
+        require(octets.size == 4 && octets.all { it.toIntOrNull() in 0..255 } &&
+            octets[0] == "10" && octets[1] == "77" && octets[2] == "0" &&
+            octets[3].toIntOrNull() in 2..254 &&
+            octets[3] == octets[3].toInt().toString()) {
+            "Peer address is outside the reserved ONEWIFI pool."
+        }
+        val error = nativeAddPeer(handle, peerPublicKey, hostAddress)
+        check(error == null) { error ?: "Native gateway could not install this peer." }
+    }
+
     fun revokePeer(handle: Long, peerPublicKey: String) {
         requireLibrary()
         require(handle != 0L) { "Gateway engine handle is invalid." }
@@ -117,6 +136,7 @@ internal object NativeGatewayBridge {
     private external fun nativeNextEgressRequest(handle: Long): String?
     private external fun nativeSubmitEgressSocket(handle: Long, requestId: Long, networkGeneration: Long, socketFileDescriptor: Int): String?
     private external fun nativeUpdateNetworkGeneration(handle: Long, networkGeneration: Long): String?
+    private external fun nativeAddPeer(handle: Long, peerPublicKey: String, assignedAddress: String): String?
     private external fun nativeRevokePeer(handle: Long, peerPublicKey: String): String?
     private external fun nativeStatus(handle: Long): String
     private external fun nativeStop(handle: Long): String?
