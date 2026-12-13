@@ -12,7 +12,7 @@ import java.net.InetAddress
  */
 internal object GatewayConfigBuilder {
     private const val DEFAULT_LISTEN_PORT = 51820
-    private const val MAX_PROTOTYPE_PEERS = 3
+    const val MAX_GATEWAY_PEERS = 16
 
     fun build(
         gatewayPrivateKey: String,
@@ -21,8 +21,8 @@ internal object GatewayConfigBuilder {
         udpChallenge: UdpChallenge? = null
     ): String {
         requireValidKey(gatewayPrivateKey, "Gateway private key")
-        require(peers.isNotEmpty() && peers.size <= MAX_PROTOTYPE_PEERS) {
-            "The experimental gateway supports one to three approved peers."
+        require(peers.isNotEmpty() && peers.size <= MAX_GATEWAY_PEERS) {
+            "The gateway supports one to sixteen approved peers."
         }
         require(listenPort in 1024..65535) { "Gateway UDP port is invalid." }
         peers.forEach { peer ->
