@@ -558,4 +558,62 @@ mod tests {
         assert_eq!(broker.pending_count(), 0);
     }
 
+    #[tokio::test]
+    async fn poll_never_delivers_expired_or_revoked_queued_requests() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(41));
+        let expired_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-expired-queued".into(),
+                    411,
+                    "1.1.1.1:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        let revoked_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-revoked-queued".into(),
+                    412,
+                    "8.8.8.8:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let expired_id = broker.pending.lock().unwrap().iter()
+            .find(|(_, entry)| entry.peer_public_key == "peer-expired-queued")
+            .map(|(id, _)| *id).expect("expired request should be pending");
+        broker.pending.lock().unwrap().get_mut(&expired_id).unwrap().deadline =
+            Instant::now() - Duration::from_millis(1);
+        broker.revoke_peer("peer-revoked-queued");
+
+        // Both requests remain in the bounded channel but are no longer valid.
+        assert!(broker.poll_request().is_none());
+        assert!(expired_waiter.await.unwrap().is_err());
+        assert!(revoked_waiter.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+
+        let valid_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-valid-queued".into(),
+                    413,
+                    "9.9.9.9:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let valid = broker.poll_request().expect("valid request must survive stale queue entries");
+        assert_eq!(valid.peer_public_key, "peer-valid-queued");
+        broker.revoke_peer("peer-valid-queued");
+        assert!(valid_waiter.await.unwrap().is_err());
+    }
+
 }
