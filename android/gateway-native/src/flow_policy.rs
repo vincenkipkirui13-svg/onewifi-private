@@ -177,6 +177,18 @@ impl FlowPolicy {
     }
 }
 
+fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
+    if header.len() != 20 { return false; }
+    let mut sum = 0u32;
+    for word in header.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
 /// Fragmentation is rejected until reassembly is explicitly implemented.
 fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
@@ -184,16 +196,21 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
         return Err("Malformed IPv4 header.");
     }
     let header_len = usize::from(packet[0] & 0x0f) * 4;
-    if header_len < 20 || header_len > packet.len() {
-        return Err("Invalid IPv4 header length.");
+    // The current egress path supports only a plain IPv4 header; rejecting
+    // options avoids ambiguous source-routing semantics.
+    if header_len != 20 || header_len > packet.len() {
+        return Err("IPv4 options are not supported by gateway egress.");
     }
     let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
     if total_len != packet.len() || total_len < header_len {
         return Err("IPv4 total length does not match packet size.");
     }
     let fragment_field = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment_field & 0x3fff != 0 {
-        return Err("Fragmented IPv4 packets are not supported.");
+    if fragment_field & 0x9fff != 0 {
+        return Err("Reserved or fragmented IPv4 packets are not supported.");
+    }
+    if !ipv4_header_checksum_valid(&packet[..header_len]) {
+        return Err("IPv4 header checksum is invalid.");
     }
 
     let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
@@ -269,6 +286,23 @@ mod tests {
             bytes[24..26].copy_from_slice(&(8u16).to_be_bytes());
         }
         bytes
+    }
+
+    #[test]
+    fn rejects_ipv4_options_reserved_flags_and_invalid_header_checksum() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+        let valid = packet(17, A_IP, SERVER_IP, 41000, 53);
+        let mut reserved_flag = valid.clone();
+        reserved_flag[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &reserved_flag, now).is_err());
+        let mut bad_checksum = valid.clone();
+        bad_checksum[8] ^= 1;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_checksum, now).is_err());
+        let mut options = valid;
+        options[0] = 0x46;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &options, now).is_err());
+        assert!(policy.is_empty());
     }
 
     #[test]
