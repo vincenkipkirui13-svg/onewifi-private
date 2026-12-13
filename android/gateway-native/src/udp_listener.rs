@@ -291,6 +291,11 @@ async fn run_udp_listener_inner(
     let mut udp_peer_tasks = crate::peer_task_handles::PeerTaskHandles::default();
     let mut tcp_peer_tasks = crate::peer_task_handles::PeerTaskHandles::default();
     let mut tcp_peer_task_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // A network-generation transition invalidates every established socket,
+    // not only requests still waiting in the JNI broker. The Android monitor
+    // also requests shutdown; this listener-side guard is an independent
+    // fail-closed backstop for active TCP/UDP bridges.
+    let initial_network_generation = egress_broker.as_ref().map(|broker| broker.current_network_generation());
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
@@ -490,6 +495,18 @@ async fn run_udp_listener_inner(
                 }
             }
             _ = timer.tick() => {
+                if let (Some(broker), Some(initial_generation)) =
+                    (egress_broker.as_ref(), initial_network_generation)
+                {
+                    if broker.current_network_generation() != initial_generation {
+                        // Stop all established bridges before allowing any more
+                        // packets to be emitted through a retired home network.
+                        udp_egress_tasks.abort_all();
+                        tcp_egress_tasks.abort_all();
+                        status.store(3, Ordering::Release);
+                        return Ok(());
+                    }
+                }
                 for (endpoint, packet) in registry.poll_timers() {
                     socket.send_to(&packet, endpoint).await?;
                 }
