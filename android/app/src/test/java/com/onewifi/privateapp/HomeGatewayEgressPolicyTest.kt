@@ -27,6 +27,13 @@ class HomeGatewayEgressPolicyTest {
         }
     }
 
+    @Test fun tcpConnectTimeoutFitsInsideNativeSocketHandoffDeadline() {
+        assertTrue(
+            "TCP connect timeout must leave time for the native five-second handoff to complete",
+            HomeGatewayEgressSocketFactory.DEFAULT_CONNECT_TIMEOUT_MS < 5_000
+        )
+    }
+
     @Test fun validatesPortRange() {
         val publicAddress = InetAddress.getByName("1.1.1.1")
         listOf(0, -1, 65536).forEach { port ->
