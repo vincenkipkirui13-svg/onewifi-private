@@ -27,6 +27,17 @@ class HomeGatewayEgressPolicyTest {
         }
     }
 
+    @Test fun parsesOnlyCanonicalIpv4LiteralsWithoutHostnameResolution() {
+        assertTrue(HomeGatewayIpv4AddressParser.parse("1.1.1.1").hostAddress == "1.1.1.1")
+        val invalid = listOf("example.com", "1.1.1", "256.1.1.1", "01.1.1.1", "1.1.1.-1", "1.1.1.1.")
+        invalid.forEach { value ->
+            try {
+                HomeGatewayIpv4AddressParser.parse(value)
+                throw AssertionError("$value must be rejected")
+            } catch (_: IllegalArgumentException) { }
+        }
+    }
+
     @Test fun tcpConnectTimeoutFitsInsideNativeSocketHandoffDeadline() {
         assertTrue(
             "TCP connect timeout must leave time for the native five-second handoff to complete",
