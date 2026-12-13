@@ -382,3 +382,111 @@ async fn authenticated_wireguard_udp_flow_round_trips_through_userspace_stack() 
         "a revoked peer must not receive a late return packet"
     );
 }
+
+
+/// Joins the authenticated WireGuard ingress, production UDP socket broker,
+/// real local UDP exchange, reverse-flow ownership, and encrypted peer reply.
+/// The loopback server is deterministic and does not claim internet/NAT reachability.
+#[tokio::test]
+async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_same_peer() {
+    use crate::udp_egress_broker::UdpEgressBroker;
+    use crate::udp_listener::perform_udp_egress;
+    use etherparse::PacketBuilder;
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    use tokio::time::{timeout, Duration};
+
+    let (gateway_private, gateway_public) = keypair(161);
+    let (remote_private, remote_public) = keypair(162);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+    let mut server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let server_address = server.local_addr().unwrap();
+    let endpoint = SocketAddr::from(([192, 0, 2, 81], 47001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, endpoint);
+
+    let peer_ip = std::net::Ipv4Addr::new(10, 77, 0, 2);
+    let payload = b"authenticated-onewifi-egress-request";
+    let builder = PacketBuilder::ipv4(peer_ip.octets(), [127, 0, 0, 1], 64)
+        .udp(41000, server_address.port());
+    let mut outbound = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut outbound, payload).unwrap();
+
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &outbound);
+    let crate::multi_peer::GatewayPacketResult::DecapsulatedIpv4 {
+        peer_public_key, packet, destination,
+    } = accepted else {
+        panic!("WireGuard-authenticated UDP request was not admitted");
+    };
+    assert_eq!(peer_public_key, remote_public);
+    assert_eq!(destination, std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(registry.flow_count(), 1);
+
+    let broker = Arc::new(UdpEgressBroker::new(42));
+    let egress = {
+        let broker = Arc::clone(&broker);
+        let peer = remote_public.clone();
+        tokio::spawn(async move {
+            perform_udp_egress(
+                broker,
+                peer,
+                7001,
+                std::net::Ipv4Addr::LOCALHOST,
+                server_address.port(),
+                peer_ip,
+                41000,
+                payload.to_vec(),
+            ).await
+        })
+    };
+
+    let request = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(request) = broker.poll_request() {
+                break request;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("production egress broker did not publish the socket request");
+    assert_eq!(request.peer_public_key, remote_public);
+    assert_eq!(request.destination, server_address);
+
+    // This is the same ownership handoff boundary used by the Android worker:
+    // a connected UDP descriptor is transferred to the native broker.
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.connect(server_address).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    broker.submit_socket_fd(request.request_id, 42, socket.into_raw_fd()).unwrap();
+
+    let mut received = [0u8; 256];
+    let (length, client) = timeout(Duration::from_secs(2), server.recv_from(&mut received))
+        .await.expect("local UDP server did not receive egress payload").unwrap();
+    assert_eq!(&received[..length], payload);
+    server.send_to(b"real-local-udp-response", client).await.unwrap();
+
+    let returned_packet = timeout(Duration::from_secs(3), egress)
+        .await.expect("production UDP egress did not return").unwrap()
+        .expect("production UDP egress rejected the socket response");
+    let (reply_endpoint, encrypted_reply) = registry
+        .encapsulate_return_packet(&returned_packet)
+        .expect("only the authenticated flow owner may receive the real socket response");
+    assert_eq!(reply_endpoint, endpoint);
+
+    let mut decrypted = vec![0u8; 65_535];
+    match remote.decapsulate(Some(endpoint.ip()), &encrypted_reply, &mut decrypted) {
+        TunnResult::WriteToTunnelV4(reply, _) => {
+            let headers = etherparse::PacketHeaders::from_ip_slice(reply).unwrap();
+            match headers.transport.unwrap() {
+                etherparse::TransportHeader::Udp(header) => {
+                    assert_eq!(header.source_port, server_address.port());
+                    assert_eq!(header.destination_port, 41000);
+                }
+                _ => panic!("expected UDP response"),
+            }
+            assert_eq!(&reply[28..], b"real-local-udp-response");
+        }
+        other => panic!("Expected encrypted response for the initiating peer, got {other:?}"),
+    }
+}
