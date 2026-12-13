@@ -95,6 +95,33 @@ fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
     sum == 0xffff
 }
 
+fn udp_checksum_valid(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> bool {
+    if udp.len() < 8 { return false; }
+    // IPv4 permits a zero UDP checksum. Any non-zero checksum must validate
+    // against the IPv4 pseudo-header and the complete UDP datagram.
+    if udp[6] == 0 && udp[7] == 0 { return true; }
+    let mut sum = 0u32;
+    let mut add_words = |bytes: &[u8]| {
+        for word in bytes.chunks(2) {
+            let value = if word.len() == 2 {
+                u16::from_be_bytes([word[0], word[1]])
+            } else {
+                u16::from_be_bytes([word[0], 0])
+            };
+            sum += u32::from(value);
+        }
+    };
+    add_words(&source.octets());
+    add_words(&destination.octets());
+    add_words(&[0, 17]);
+    add_words(&(udp.len() as u16).to_be_bytes());
+    add_words(udp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 fn parse_unfragmented_udp(
     packet: &[u8],
 ) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, &[u8])> {
@@ -120,6 +147,9 @@ fn parse_unfragmented_udp(
     }
     let local = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let remote = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if !udp_checksum_valid(local, remote, udp) {
+        return None;
+    }
     let local_port = u16::from_be_bytes([udp[0], udp[1]]);
     let remote_port = u16::from_be_bytes([udp[2], udp[3]]);
     if local_port == 0 || remote_port == 0 {
@@ -554,6 +584,23 @@ mod udp_egress_packet_tests {
         let mut options = valid;
         options[0] = 0x46;
         assert!(parse_unfragmented_udp(&options).is_none());
+    }
+
+    #[test]
+    fn rejects_corrupt_udp_checksum_but_accepts_ipv4_zero_checksum() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"dns-query");
+        assert!(parse_unfragmented_udp(&valid).is_some());
+
+        let mut corrupted = valid.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(parse_unfragmented_udp(&corrupted).is_none());
+
+        let mut checksum_disabled = valid;
+        checksum_disabled[26] = 0;
+        checksum_disabled[27] = 0;
+        assert!(parse_unfragmented_udp(&checksum_disabled).is_some());
     }
 
     #[test]
