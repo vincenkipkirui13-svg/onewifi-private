@@ -285,6 +285,15 @@ mod tests {
         } else {
             bytes[24..26].copy_from_slice(&(8u16).to_be_bytes());
         }
+        let mut sum = 0u32;
+        for word in bytes[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !(sum as u16);
+        bytes[10..12].copy_from_slice(&checksum.to_be_bytes());
         bytes
     }
 
