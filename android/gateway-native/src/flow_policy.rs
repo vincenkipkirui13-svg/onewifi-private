@@ -486,6 +486,16 @@ mod tests {
 
         let mut fragmented = packet(17, A_IP, SERVER_IP, 45000, 53);
         fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        fragmented[10] = 0;
+        fragmented[11] = 0;
+        let mut fragment_sum = 0u32;
+        for word in fragmented[..20].chunks_exact(2) {
+            fragment_sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (fragment_sum >> 16) != 0 {
+            fragment_sum = (fragment_sum & 0xffff) + (fragment_sum >> 16);
+        }
+        fragmented[10..12].copy_from_slice(&(!(fragment_sum as u16)).to_be_bytes());
         assert!(policy.authorize_outbound(PEER_A, A_IP, &fragmented, now).is_err());
 
         let icmp = packet(1, A_IP, SERVER_IP, 45000, 53);
