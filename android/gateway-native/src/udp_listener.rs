@@ -144,7 +144,7 @@ fn parse_unfragmented_udp(
     }
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
     // Reject the reserved flag, MF, and non-zero fragment offsets; DF is valid.
-    if fragment & 0x9fff != 0 || !ipv4_header_checksum_valid(&packet[..header_len]) {
+    if fragment & 0xbfff != 0 || !ipv4_header_checksum_valid(&packet[..header_len]) {
         return None;
     }
     let udp = &packet[header_len..total_len];
@@ -612,6 +612,25 @@ mod udp_egress_packet_tests {
         checksum_disabled[26] = 0;
         checksum_disabled[27] = 0;
         assert!(parse_unfragmented_udp(&checksum_disabled).is_some());
+    }
+
+    #[test]
+    fn accepts_ipv4_dont_fragment_flag() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let mut packet = make_udp_packet(local, remote, 53001, 53, b"query");
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[10] = 0;
+        packet[11] = 0;
+        let mut sum = 0u32;
+        for word in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        assert!(parse_unfragmented_udp(&packet).is_some());
     }
 
     #[test]
