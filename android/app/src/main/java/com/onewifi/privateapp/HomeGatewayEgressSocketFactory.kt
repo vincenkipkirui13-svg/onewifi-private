@@ -94,3 +94,29 @@ internal class HomeGatewayEgressSocketFactory(context: Context) {
         const val MAX_CONNECT_TIMEOUT_MS = 15_000
     }
 }
+
+
+/**
+ * Parses only canonical dotted-decimal IPv4 literals. This deliberately avoids
+ * InetAddress hostname resolution so malformed/native request data can never
+ * trigger DNS lookups on the gateway phone.
+ */
+internal object HomeGatewayIpv4AddressParser {
+    fun parse(value: String): InetAddress {
+        val parts = value.split('.')
+        require(parts.size == 4) { "Egress destination must be a dotted-decimal IPv4 literal." }
+        val octets = parts.map { part ->
+            require(part.isNotEmpty() && part.all { it in '0'..'9' }) {
+                "Egress destination contains a non-decimal IPv4 octet."
+            }
+            require(part == "0" || !part.startsWith('0')) {
+                "Egress destination IPv4 octets must not contain leading zeros."
+            }
+            val number = part.toIntOrNull()
+                ?: throw IllegalArgumentException("Egress destination IPv4 octet is out of range.")
+            require(number in 0..255) { "Egress destination IPv4 octet is out of range." }
+            number.toByte()
+        }
+        return InetAddress.getByAddress(octets)
+    }
+}
