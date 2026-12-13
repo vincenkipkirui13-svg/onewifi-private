@@ -39,6 +39,15 @@ impl<T> Drop for AbortOnDrop<T> {
         self.0.abort();
     }
 }
+
+/// Ensure the public listener state never remains Listening after any exit path.
+struct ListenerStatusGuard(Arc<AtomicU8>);
+
+impl Drop for ListenerStatusGuard {
+    fn drop(&mut self) {
+        self.0.store(3, Ordering::Release);
+    }
+}
 static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -291,6 +300,9 @@ async fn run_udp_listener_inner(
     let (mut stack_sink, mut stack_stream) = stack.split();
 
     status.store(2, Ordering::Release);
+    // Covers normal shutdown, explicit network loss, and every early error
+    // return from socket I/O or packet-stack processing.
+    let _status_guard = ListenerStatusGuard(Arc::clone(&status));
     if let Some(config) = probe.as_ref() {
         let registration = registration_frame(config.challenge_id);
         socket.send_to(&registration, config.verifier_endpoint).await?;
@@ -1073,6 +1085,17 @@ mod tests {
         shutdown_tx.send(()).unwrap();
         assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
     }
+
+    #[test]
+    fn listener_status_returns_to_stopped_when_owner_exits() {
+        let status = Arc::new(AtomicU8::new(2));
+        {
+            let _guard = ListenerStatusGuard(Arc::clone(&status));
+            assert_eq!(status.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(status.load(Ordering::Acquire), 3);
+    }
+
 
     #[tokio::test]
     async fn listener_runner_is_aborted_when_its_owner_exits() {
