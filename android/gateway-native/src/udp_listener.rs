@@ -34,7 +34,7 @@ static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
 
-async fn perform_udp_egress(
+pub(crate) async fn perform_udp_egress(
     broker: Arc<UdpEgressBroker>,
     peer_public_key: String,
     flow_id: u64,
