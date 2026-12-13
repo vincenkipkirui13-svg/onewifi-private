@@ -29,6 +29,14 @@ class GatewayConfigBuilderTest {
     }
 
     @Test
+    fun rejectsNonCanonicalTunnelAddressOctets() {
+        val malformed = peers(1).map { it.copy(assignedAddress = "10.77.0.02/32") }
+        expectFailure {
+            GatewayConfigBuilder.build(key(200), malformed)
+        }
+    }
+
+    @Test
     fun rejectsDuplicatePeerKeysAndTunnelAddresses() {
         val duplicateKey = peers(2).toMutableList().also {
             it[1] = it[1].copy(publicKey = it[0].publicKey)
