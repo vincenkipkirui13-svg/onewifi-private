@@ -56,6 +56,21 @@ internal object HomeGatewayEgressPolicy {
         val second = bytes[1].toInt() and 0xff
         if (first !in 0x20..0x3f) return false
 
+        // NAT64 translation prefixes can encode private or otherwise blocked
+        // IPv4 destinations while appearing as globally routable IPv6.
+        // Block the well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48.
+        if (first == 0x00 && second == 0x64 &&
+            (bytes[2].toInt() and 0xff) == 0xff &&
+            (bytes[3].toInt() and 0xff) == 0x9b
+        ) {
+            val thirdWord = bytes[4].toInt() and 0xff
+            val fourthWord = bytes[5].toInt() and 0xff
+            if ((thirdWord == 0 && fourthWord == 0 &&
+                    bytes.sliceArray(6..11).all { it == 0.toByte() }) ||
+                (thirdWord == 0 && fourthWord == 1)
+            ) return false
+        }
+
         // Exclude IETF protocol-assignment/special-purpose space 2001::/23.
         if (first == 0x20 && second == 0x01 &&
             (bytes[2].toInt() and 0xff) < 0x02
