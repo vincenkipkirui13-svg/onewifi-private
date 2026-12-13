@@ -29,6 +29,16 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 const MAX_UDP_PAYLOAD: usize = 1232;
 const MAX_PENDING_TCP_EGRESS: usize = 16;
 const MAX_PENDING_UDP_PER_PEER: usize = MAX_PENDING_PER_PEER;
+
+/// Abort a spawned task when its owning listener exits, including error paths.
+/// Tokio JoinHandle normally detaches its task when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -277,7 +287,7 @@ async fn run_udp_listener_inner(
         io::ErrorKind::Other,
         "The gateway packet stack did not provide its TCP listener.",
     ))?;
-    let runner_task = tokio::spawn(runner);
+    let _runner_task = AbortOnDrop(tokio::spawn(runner));
     let (mut stack_sink, mut stack_stream) = stack.split();
 
     status.store(2, Ordering::Release);
@@ -302,7 +312,6 @@ async fn run_udp_listener_inner(
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                runner_task.abort();
                 udp_egress_tasks.abort_all();
                 tcp_egress_tasks.abort_all();
                 status.store(3, Ordering::Release);
@@ -1063,6 +1072,32 @@ mod tests {
         assert!(timeout(Duration::from_millis(150), client.recv_from(&mut output)).await.is_err());
         shutdown_tx.send(()).unwrap();
         assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn listener_runner_is_aborted_when_its_owner_exits() {
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        {
+            let task = tokio::spawn(async move {
+                let _signal = DropSignal(Some(dropped_tx));
+                std::future::pending::<()>().await;
+            });
+            let _guard = AbortOnDrop(task);
+        }
+
+        timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("listener-owned runner must be cancelled when the listener exits")
+            .expect("runner drop signal must be delivered");
     }
 
     #[tokio::test]
