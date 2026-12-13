@@ -61,6 +61,19 @@ impl UdpEgressBroker {
         }
     }
 
+    fn next_request_id(&self) -> io::Result<u64> {
+        // Never wrap the request counter: reusing an earlier identifier could
+        // let a delayed JNI completion target an unrelated future request.
+        self.next_id.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1).filter(|next| *next != 0),
+        ).map_err(|_| io::Error::new(
+            io::ErrorKind::Other,
+            "UDP request identifier exhausted.",
+        ))
+    }
+
     pub fn current_network_generation(&self) -> u64 {
         self.network_generation.load(Ordering::Acquire)
     }
@@ -104,16 +117,7 @@ impl UdpEgressBroker {
             return Err(io::Error::new(io::ErrorKind::NetworkDown, "Home Wi-Fi generation changed."));
         }
 
-        // Never wrap the request counter: reusing an earlier identifier could
-        // let a delayed JNI completion target an unrelated future request.
-        let request_id = self.next_id.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| current.checked_add(1).filter(|next| *next != 0),
-        ).map_err(|_| io::Error::new(
-            io::ErrorKind::Other,
-            "UDP request identifier exhausted.",
-        ))?;
+        let request_id = self.next_request_id()?;
         let (completion, receiver) = oneshot::channel();
         let deadline = Instant::now() + UDP_EGRESS_DEADLINE;
         {
@@ -237,11 +241,7 @@ mod tests {
     fn request_identifier_exhaustion_never_wraps_or_reuses_an_id() {
         let broker = UdpEgressBroker::new(1);
         broker.next_id.store(u64::MAX, Ordering::Relaxed);
-        let result = broker.next_id.fetch_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |current| current.checked_add(1).filter(|next| *next != 0),
-        );
+        let result = broker.next_request_id();
         assert!(result.is_err(), "exhausted request IDs must fail rather than wrap");
         assert_eq!(broker.next_id.load(Ordering::Relaxed), u64::MAX);
     }
