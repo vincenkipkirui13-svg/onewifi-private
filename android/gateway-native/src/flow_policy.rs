@@ -337,13 +337,18 @@ mod tests {
         // Construct valid transport checksums so policy tests exercise the
         // same validation path as packets emitted by a real tunnel peer.
         let transport = &bytes[20..];
+        let source_octets = source.octets();
+        let destination_octets = destination.octets();
+        let protocol_bytes = [0, protocol];
+        let length_bytes = (transport.len() as u16).to_be_bytes();
         let mut pseudo_sum = 0u64;
-        for word in source.octets().chunks(2)
-            .chain(destination.octets().chunks(2))
-            .chain([[0, protocol].as_slice().chunks(2)].into_iter().flatten())
-            .chain((transport.len() as u16).to_be_bytes().chunks(2))
-            .chain(transport.chunks(2))
-        {
+        for word in [
+            source_octets.as_slice(),
+            destination_octets.as_slice(),
+            protocol_bytes.as_slice(),
+            length_bytes.as_slice(),
+            transport,
+        ].into_iter().flat_map(|part| part.chunks(2)) {
             let value = if word.len() == 2 { u16::from_be_bytes([word[0], word[1]]) }
                 else { u16::from_be_bytes([word[0], 0]) };
             pseudo_sum += u64::from(value);
