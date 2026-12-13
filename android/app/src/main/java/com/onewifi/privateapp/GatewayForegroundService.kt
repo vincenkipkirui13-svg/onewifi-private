@@ -244,7 +244,7 @@ internal class GatewayForegroundService : Service() {
                     check(generation == networkGeneration.get()) {
                         "Egress request belongs to an obsolete home Wi-Fi generation."
                     }
-                    val destination = InetAddress.getByName(request.getString("destinationIp"))
+                    val destination = HomeGatewayIpv4AddressParser.parse(request.getString("destinationIp"))
                     val port = request.getInt("destinationPort")
                     check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
                         "Egress request expired before socket creation."
