@@ -330,8 +330,11 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
+                // A JoinError (for example, a task panic) has no peer key.
+                // Prune all completed handles so failed tasks cannot accumulate
+                // and eventually exhaust the per-peer task budget.
+                udp_peer_tasks.prune_all_finished();
                 if let Some(Ok((peer_public_key, response))) = completed {
-                    udp_peer_tasks.prune_finished(&peer_public_key);
                     if let Some(response_packet) = response {
                         if registry.contains_peer(&peer_public_key) {
                             if let Ok((endpoint, encrypted)) =
@@ -344,14 +347,11 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = tcp_egress_tasks.join_next(), if !tcp_egress_tasks.is_empty() => {
-                if let Some(Ok((peer_public_key, result))) = completed {
-                    if let Some(count) = tcp_peer_task_counts.get_mut(&peer_public_key) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            tcp_peer_task_counts.remove(&peer_public_key);
-                        }
-                    }
-                    tcp_peer_tasks.prune_finished(&peer_public_key);
+                // Rebuild per-peer counts from live handles. This also handles
+                // JoinError, where the task's normal peer-tagged result is absent.
+                tcp_peer_tasks.prune_all_finished();
+                tcp_peer_task_counts = tcp_peer_tasks.active_counts();
+                if let Some(Ok((_peer_public_key, result))) = completed {
                     if let Err(error) = result {
                         tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
                     }
