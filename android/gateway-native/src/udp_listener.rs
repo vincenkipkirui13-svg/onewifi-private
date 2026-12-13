@@ -28,6 +28,7 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 
 const MAX_UDP_PAYLOAD: usize = 1232;
 const MAX_PENDING_TCP_EGRESS: usize = 16;
+const MAX_PENDING_UDP_PER_PEER: usize = 4;
 static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -455,7 +456,11 @@ async fn run_udp_listener_inner(
                                     if let Some((local, remote, local_port, remote_port, payload)) =
                                         parse_unfragmented_udp(&packet)
                                     {
-                                        if payload.len() <= MAX_UDP_PAYLOAD {
+                                        let peer_task_count = udp_peer_tasks.active_counts()
+                                            .get(&peer_public_key).copied().unwrap_or(0);
+                                        if payload.len() <= MAX_UDP_PAYLOAD
+                                            && peer_task_count < MAX_PENDING_UDP_PER_PEER
+                                        {
                                             let payload = payload.to_vec();
                                             let broker = Arc::clone(broker);
                                             let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
