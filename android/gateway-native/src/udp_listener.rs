@@ -83,6 +83,18 @@ async fn perform_tcp_egress(
     })
 }
 
+fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
+    if header.len() != 20 { return false; }
+    let mut sum = 0u32;
+    for word in header.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 fn parse_unfragmented_udp(
     packet: &[u8],
 ) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, &[u8])> {
@@ -91,11 +103,14 @@ fn parse_unfragmented_udp(
     }
     let header_len = usize::from(packet[0] & 0x0f) * 4;
     let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    if header_len < 20 || header_len + 8 > packet.len() || total_len != packet.len() {
+    // Only canonical 20-byte IPv4 headers are supported. Options, including
+    // source-route options, are not interpreted by this socket egress path.
+    if header_len != 20 || header_len + 8 > packet.len() || total_len != packet.len() {
         return None;
     }
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment & 0x3fff != 0 {
+    // Reject the reserved flag, MF, and non-zero fragment offsets; DF is valid.
+    if fragment & 0x9fff != 0 || !ipv4_header_checksum_valid(&packet[..header_len]) {
         return None;
     }
     let udp = &packet[header_len..total_len];
@@ -523,6 +538,22 @@ mod udp_egress_packet_tests {
         assert_eq!(parsed.2, 53000);
         assert_eq!(parsed.3, 53);
         assert_eq!(parsed.4, b"dns-query");
+    }
+
+    #[test]
+    fn rejects_ipv4_options_reserved_flags_and_invalid_header_checksum() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"query");
+        let mut reserved_flag = valid.clone();
+        reserved_flag[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&reserved_flag).is_none());
+        let mut bad_checksum = valid.clone();
+        bad_checksum[8] ^= 1;
+        assert!(parse_unfragmented_udp(&bad_checksum).is_none());
+        let mut options = valid;
+        options[0] = 0x46;
+        assert!(parse_unfragmented_udp(&options).is_none());
     }
 
     #[test]
