@@ -88,6 +88,11 @@ impl FlowPolicy {
         if tuple.source != assigned_ip {
             return Err("Packet source does not match the authenticated peer address.");
         }
+        // Apply the public-destination policy only to new outbound requests.
+        // Return packets must be allowed to target the peer's private tunnel IP.
+        if !is_globally_routable_ipv4(tuple.destination) {
+            return Err("Special-use or non-public IPv4 destinations are not allowed.");
+        }
         self.expire(now);
 
         if let Some(record) = self.flows.get_mut(&tuple) {
@@ -276,9 +281,6 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
         || destination == Ipv4Addr::BROADCAST
     {
         return Err("Unspecified, multicast, or broadcast addresses are not allowed.");
-    }
-    if !is_globally_routable_ipv4(destination) {
-        return Err("Special-use or non-public IPv4 destinations are not allowed.");
     }
 
     let transport = &packet[header_len..total_len];
