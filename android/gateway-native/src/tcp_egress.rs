@@ -165,8 +165,11 @@ mod tests {
 
     #[tokio::test]
     async fn default_budget_allows_transfers_larger_than_the_old_one_megabyte_cap() {
-        let (mut client, bridge_client) = duplex(16 * 1024);
-        let (bridge_upstream, mut upstream) = duplex(16 * 1024);
+        // The test endpoints must buffer the full payload because this test
+        // deliberately writes each half before reading the opposite half.
+        let endpoint_capacity = 2 * 1024 * 1024;
+        let (mut client, bridge_client) = duplex(endpoint_capacity);
+        let (bridge_upstream, mut upstream) = duplex(endpoint_capacity);
         let limits = TcpEgressLimits::default();
         let request = vec![0x41; 1024 * 1024 + 1];
         let reply = vec![0x52; 1024 * 1024 + 17];
