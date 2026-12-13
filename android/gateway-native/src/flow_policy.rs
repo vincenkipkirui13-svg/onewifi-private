@@ -222,6 +222,29 @@ fn transport_checksum_valid(
     sum == 0xffff
 }
 
+
+/// Defense-in-depth destination filter. Android repeats this policy immediately
+/// before creating a physical-Wi-Fi socket; rejecting here prevents private,
+/// link-local, documentation, and special-use destinations from entering the
+/// egress broker queue at all.
+fn is_globally_routable_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false; }
+    if a == 100 && (64..=127).contains(&b) { return false; }
+    if a == 169 && b == 254 { return false; }
+    if a == 172 && (16..=31).contains(&b) { return false; }
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false; }
+    if a == 192 && b == 168 { return false; }
+    if a == 192 && b == 31 && c == 196 { return false; }
+    if a == 192 && b == 52 && c == 193 { return false; }
+    if a == 192 && b == 88 && c == 99 { return false; }
+    if a == 192 && b == 175 && c == 48 { return false; }
+    if a == 198 && (b == 18 || b == 19) { return false; }
+    if a == 198 && b == 51 && c == 100 { return false; }
+    if a == 203 && b == 0 && c == 113 { return false; }
+    true
+}
+
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
 /// Fragmentation is rejected until reassembly is explicitly implemented.
 fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
@@ -253,6 +276,9 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
         || destination == Ipv4Addr::BROADCAST
     {
         return Err("Unspecified, multicast, or broadcast addresses are not allowed.");
+    }
+    if !is_globally_routable_ipv4(destination) {
+        return Err("Special-use or non-public IPv4 destinations are not allowed.");
     }
 
     let transport = &packet[header_len..total_len];
@@ -377,6 +403,42 @@ mod tests {
         bad_udp[26] ^= 0x01;
         assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_udp, now).is_err());
         assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_public_and_special_use_ipv4_egress_destinations() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(32).unwrap();
+        let blocked = [
+            "0.1.2.3", "10.1.2.3", "100.64.0.1", "127.0.0.1",
+            "169.254.1.1", "172.16.0.1", "192.0.0.1", "192.0.2.1",
+            "192.31.196.1", "192.52.193.1", "192.88.99.1",
+            "192.168.1.1", "192.175.48.1", "198.18.0.1",
+            "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1",
+        ];
+        for (index, address) in blocked.iter().enumerate() {
+            let destination = address.parse().unwrap();
+            let packet = packet(
+                17, A_IP, destination, 52000 + index as u16, 53,
+            );
+            assert!(
+                policy.authorize_outbound(PEER_A, A_IP, &packet, now).is_err(),
+                "{address} must not enter the egress flow table",
+            );
+        }
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn accepts_public_ipv4_egress_destinations() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        for (index, address) in ["1.1.1.1", "8.8.8.8", "192.0.1.1"].iter().enumerate() {
+            let destination = address.parse().unwrap();
+            let packet = packet(17, A_IP, destination, 53000 + index as u16, 53);
+            policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
+        }
+        assert_eq!(policy.len(), 3);
     }
 
     #[test]
