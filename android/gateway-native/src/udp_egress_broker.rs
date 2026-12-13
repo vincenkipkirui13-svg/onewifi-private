@@ -66,9 +66,16 @@ impl UdpEgressBroker {
     }
 
     pub fn set_network_generation(&self, generation: u64) {
-        self.network_generation.store(generation, Ordering::Release);
+        // Serialize the generation transition with socket acceptance. If the
+        // atomic were updated before taking this lock, submit_socket_fd could
+        // pass its final check just before the transition and still adopt an
+        // FD from the network that is being retired.
         if let Ok(mut pending) = self.pending.lock() {
+            self.network_generation.store(generation, Ordering::Release);
             pending.retain(|_, entry| entry.network_generation == generation);
+        } else {
+            // A poisoned pending map must never leave the old network marked current.
+            self.network_generation.store(generation, Ordering::Release);
         }
     }
 
