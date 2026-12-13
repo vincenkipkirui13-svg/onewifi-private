@@ -29,7 +29,12 @@ class HomeGatewayEgressPolicyTest {
 
     @Test fun parsesOnlyCanonicalIpv4LiteralsWithoutHostnameResolution() {
         assertTrue(HomeGatewayIpv4AddressParser.parse("1.1.1.1").hostAddress == "1.1.1.1")
-        val invalid = listOf("example.com", "1.1.1", "256.1.1.1", "01.1.1.1", "1.1.1.-1", "1.1.1.1.")
+        assertTrue(HomeGatewayIpv4AddressParser.parse("255.255.255.255").hostAddress == "255.255.255.255")
+        val invalid = listOf(
+            "example.com", "1.1.1", "256.1.1.1", "01.1.1.1", "1.1.1.-1", "1.1.1.1.",
+            "::1", "1.1.1.1:80", " 1.1.1.1", "1.1.1.1 ", "+1.1.1.1",
+            "1..1.1", "1.1.1.999", "１２.1.1.1"
+        )
         invalid.forEach { value ->
             try {
                 HomeGatewayIpv4AddressParser.parse(value)
