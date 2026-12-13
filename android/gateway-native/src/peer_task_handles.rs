@@ -30,6 +30,24 @@ impl PeerTaskHandles {
             false
         }
     }
+
+    /// Prune every peer after JoinSet reports completion without a task result.
+    /// JoinError (including panic/cancellation) does not carry the peer key, so
+    /// cleanup must not depend on receiving the task's normal return value.
+    pub fn prune_all_finished(&mut self) {
+        self.tasks.retain(|_, tasks| {
+            tasks.retain(|task| !task.is_finished());
+            !tasks.is_empty()
+        });
+    }
+
+    /// Snapshot the live task counts after pruning completed handles.
+    pub fn active_counts(&self) -> HashMap<String, usize> {
+        self.tasks.iter()
+            .map(|(peer, tasks)| (peer.clone(), tasks.iter().filter(|task| !task.is_finished()).count()))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -72,6 +90,26 @@ mod tests {
         assert!(saw_other);
         assert!(saw_revoked_abort);
         assert!(tasks.prune_finished("other-peer"));
+    }
+
+    #[tokio::test]
+    async fn completed_panicked_tasks_are_pruned_without_a_peer_result() {
+        let mut tasks = PeerTaskHandles::default();
+        let mut join_set = JoinSet::new();
+        let handle = join_set.spawn(async move {
+            panic!("simulated peer task panic");
+            #[allow(unreachable_code)]
+            "unreachable"
+        });
+        tasks.track("panicked-peer".into(), handle);
+        assert_eq!(tasks.active_counts().get("panicked-peer"), Some(&1));
+
+        let result = join_set.join_next().await.expect("panic completion");
+        assert!(result.unwrap_err().is_panic());
+        tasks.prune_all_finished();
+
+        assert!(!tasks.active_counts().contains_key("panicked-peer"));
+        assert!(tasks.prune_finished("panicked-peer"));
     }
 
     #[tokio::test]
