@@ -269,6 +269,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn duplicate_socket_submission_is_rejected_without_taking_the_second_fd() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(21));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-duplicate".into(),
+                    211,
+                    "1.1.1.1:443".parse().unwrap(),
+                    21,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("request should be queued");
+
+        let (first, _first_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        broker.submit_socket_fd(
+            request.request_id,
+            21,
+            first.into_raw_fd(),
+        ).expect("first submission should transfer ownership");
+
+        let (second, _second_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let second_fd = second.into_raw_fd();
+        let duplicate = broker.submit_socket_fd(request.request_id, 21, second_fd);
+        assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::NotFound);
+        // A rejected duplicate remains caller-owned and must be closed by caller.
+        drop(unsafe { OwnedFd::from_raw_fd(second_fd) });
+
+        assert!(waiting.await.unwrap().is_ok());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_request_rejects_late_socket_submission() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(22));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-expired".into(),
+                    221,
+                    "9.9.9.9:53".parse().unwrap(),
+                    22,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("request should be queued");
+        {
+            let mut pending = broker.pending.lock().unwrap();
+            pending.get_mut(&request.request_id).unwrap().deadline =
+                Instant::now() - Duration::from_millis(1);
+        }
+
+        let (late, _late_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let late_fd = late.into_raw_fd();
+        let result = broker.submit_socket_fd(request.request_id, 22, late_fd);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // Expired submissions do not transfer ownership to the native broker.
+        drop(unsafe { OwnedFd::from_raw_fd(late_fd) });
+
+        broker.set_network_generation(23);
+        assert!(waiting.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
     async fn stale_generation_and_revoked_peer_cannot_receive_a_socket() {
         let broker = std::sync::Arc::new(UdpEgressBroker::new(2));
         let waiting = {
