@@ -14,7 +14,7 @@ use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 use tokio::time::timeout;
-use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_UDP_EGRESS};
+use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_PER_PEER, MAX_PENDING_UDP_EGRESS};
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
@@ -28,7 +28,7 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 
 const MAX_UDP_PAYLOAD: usize = 1232;
 const MAX_PENDING_TCP_EGRESS: usize = 16;
-const MAX_PENDING_UDP_PER_PEER: usize = 4;
+const MAX_PENDING_UDP_PER_PEER: usize = MAX_PENDING_PER_PEER;
 static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
@@ -375,7 +375,7 @@ async fn run_udp_listener_inner(
                                     destination.port(),
                                 );
                                 let peer_task_count = tcp_peer_task_counts.get(&peer_public_key).copied().unwrap_or(0);
-                                if flow_is_owned && peer_task_count < 4 {
+                                if flow_is_owned && peer_task_count < MAX_PENDING_PER_PEER {
                                     if let Some(broker) = egress_broker.as_ref() {
                                         let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
                                         if flow_id != 0 {
