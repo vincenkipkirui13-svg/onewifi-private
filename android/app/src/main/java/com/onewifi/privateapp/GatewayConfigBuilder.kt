@@ -1,6 +1,6 @@
 package com.onewifi.privateapp
 
-import android.util.Base64
+import java.util.Base64
 import java.net.Inet4Address
 import java.net.InetAddress
 
@@ -78,14 +78,14 @@ internal object GatewayConfigBuilder {
             "$label is malformed."
         }
         val decoded = try {
-            Base64.decode(value, Base64.NO_WRAP)
+            Base64.getDecoder().decode(value)
         } catch (_: IllegalArgumentException) {
             throw IllegalArgumentException("$label is malformed.")
         }
         require(decoded.size == 32 && decoded.any { it.toInt() != 0 }) {
             "$label is not a valid WireGuard key."
         }
-        require(Base64.encodeToString(decoded, Base64.NO_WRAP) == value) {
+        require(Base64.getEncoder().encodeToString(decoded) == value) {
             "$label is not canonical Base64."
         }
     }
