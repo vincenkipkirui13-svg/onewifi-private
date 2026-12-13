@@ -239,7 +239,7 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
         return Err("IPv4 total length does not match packet size.");
     }
     let fragment_field = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment_field & 0x9fff != 0 {
+    if fragment_field & 0xbfff != 0 {
         return Err("Reserved or fragmented IPv4 packets are not supported.");
     }
     if !ipv4_header_checksum_valid(&packet[..header_len]) {
@@ -455,6 +455,25 @@ mod tests {
         let later = now + UDP_IDLE_TIMEOUT + Duration::from_secs(1);
         assert!(policy.authorize_return(&reply, later).is_err());
         assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn accepts_ipv4_dont_fragment_flag() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let mut packet = packet(17, A_IP, SERVER_IP, 45001, 53);
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[10] = 0;
+        packet[11] = 0;
+        let mut sum = 0u32;
+        for word in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
     }
 
     #[test]
