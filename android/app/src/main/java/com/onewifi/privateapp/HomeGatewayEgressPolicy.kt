@@ -38,6 +38,7 @@ internal object HomeGatewayEgressPolicy {
         // Documentation, deprecated relay-anycast, and special-use anycast blocks.
         if (a == 192 && b == 88 && c == 99) return false
         // AS112-v4 reverse-DNS sinkhole address space is not public egress.
+        if (a == 192 && b == 31 && c == 196) return false
         if (a == 192 && b == 175 && c == 48) return false
         if (a == 198 && (b == 18 || b == 19)) return false
         if (a == 203 && b == 0 && c == 113) return false
