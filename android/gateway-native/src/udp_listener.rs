@@ -69,7 +69,7 @@ pub(crate) async fn perform_udp_egress(
 }
 
 
-async fn perform_tcp_egress(
+pub(crate) async fn perform_tcp_egress(
     broker: Arc<UdpEgressBroker>,
     peer_public_key: String,
     flow_id: u64,
