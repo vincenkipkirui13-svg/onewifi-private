@@ -409,7 +409,11 @@ async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_sam
 
     let peer_ip = std::net::Ipv4Addr::new(10, 77, 0, 2);
     let payload = b"authenticated-onewifi-egress-request";
-    let builder = PacketBuilder::ipv4(peer_ip.octets(), [127, 0, 0, 1], 64)
+    // Use a globally routable destination in the authenticated packet so the
+    // production egress policy remains enabled. The test broker receives a
+    // connected loopback fixture socket below; no public network is contacted.
+    let egress_destination = std::net::Ipv4Addr::new(192, 0, 1, 1);
+    let builder = PacketBuilder::ipv4(peer_ip.octets(), egress_destination.octets(), 64)
         .udp(41000, server_address.port());
     let mut outbound = Vec::with_capacity(builder.size(payload.len()));
     builder.write(&mut outbound, payload).unwrap();
@@ -421,7 +425,7 @@ async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_sam
         panic!("WireGuard-authenticated UDP request was not admitted");
     };
     assert_eq!(peer_public_key, remote_public);
-    assert_eq!(destination, std::net::Ipv4Addr::LOCALHOST);
+    assert_eq!(destination, egress_destination);
     assert_eq!(registry.flow_count(), 1);
 
     let broker = Arc::new(UdpEgressBroker::new(42));
@@ -433,7 +437,7 @@ async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_sam
                 broker,
                 peer,
                 7001,
-                std::net::Ipv4Addr::LOCALHOST,
+                egress_destination,
                 server_address.port(),
                 peer_ip,
                 41000,
@@ -451,7 +455,7 @@ async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_sam
         }
     }).await.expect("production egress broker did not publish the socket request");
     assert_eq!(request.peer_public_key, remote_public);
-    assert_eq!(request.destination, server_address);
+    assert_eq!(request.destination, SocketAddr::new(egress_destination.into(), server_address.port()));
 
     // This is the same ownership handoff boundary used by the Android worker:
     // a connected UDP descriptor is transferred to the native broker.
