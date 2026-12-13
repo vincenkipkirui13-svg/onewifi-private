@@ -1085,14 +1085,16 @@ mod tests {
             }
         }
 
+        let (started_tx, started_rx) = oneshot::channel();
         let (dropped_tx, dropped_rx) = oneshot::channel();
-        {
-            let task = tokio::spawn(async move {
-                let _signal = DropSignal(Some(dropped_tx));
-                std::future::pending::<()>().await;
-            });
-            let _guard = AbortOnDrop(task);
-        }
+        let task = tokio::spawn(async move {
+            let _signal = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop(task);
+        started_rx.await.expect("runner task must start before its owner exits");
+        drop(guard);
 
         timeout(Duration::from_secs(1), dropped_rx)
             .await
