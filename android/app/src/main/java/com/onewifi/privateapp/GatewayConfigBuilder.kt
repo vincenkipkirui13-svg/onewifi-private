@@ -91,7 +91,7 @@ internal object GatewayConfigBuilder {
     }
 
     private fun requireValidAssignment(value: String) {
-        val match = Regex("^10\\.77\\.0\\.(\\d{1,3})/32$").matchEntire(value)
+        val match = Regex("^10\\.77\\.0\\.(0|[1-9][0-9]{0,2})/32$").matchEntire(value)
             ?: throw IllegalArgumentException("Peer tunnel address is outside the reserved ONEWIFI range.")
         val host = match.groupValues[1].toIntOrNull()
             ?: throw IllegalArgumentException("Peer tunnel address is invalid.")
