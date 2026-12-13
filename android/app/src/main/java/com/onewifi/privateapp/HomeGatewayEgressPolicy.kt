@@ -20,12 +20,10 @@ internal object HomeGatewayEgressPolicy {
         ) return false
         return when (address) {
             is Inet4Address -> isPublicIpv4(address.address)
-            isInet6Address(address) -> isPublicIpv6(address.address)
+            is Inet6Address -> isPublicIpv6(address.address)
             else -> false
         }
     }
-
-    private fun isInet6Address(address: InetAddress): Boolean = address is Inet6Address
 
     private fun isPublicIpv4(bytes: ByteArray): Boolean {
         if (bytes.size != 4) return false
