@@ -87,7 +87,10 @@ internal class HomeGatewayEgressSocketFactory(context: Context) {
     }
 
     companion object {
-        const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+        // The native broker expires socket hand-offs after five seconds. Keep
+        // TCP connect attempts shorter so a slow endpoint cannot monopolize
+        // the single Android socket worker beyond the request lifetime.
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 4_000
         const val MAX_CONNECT_TIMEOUT_MS = 15_000
     }
 }
