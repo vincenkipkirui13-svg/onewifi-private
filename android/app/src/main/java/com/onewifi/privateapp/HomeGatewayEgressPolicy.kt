@@ -60,11 +60,14 @@ internal object HomeGatewayEgressPolicy {
         // Exclude 6to4 transition addresses (2002::/16).
         if (first == 0x20 && second == 0x02) return false
 
-        // Documentation prefix (2001:db8::/32).
+        // Documentation prefixes (2001:db8::/32 and 3fff::/20).
         if (first == 0x20 && second == 0x01 &&
             (bytes[2].toInt() and 0xff) == 0x0d &&
             (bytes[3].toInt() and 0xff) == 0xb8
         ) return false
+
+        // Documentation-only IPv6 allocation (3fff::/20).
+        if (first == 0x3f && (second and 0xf0) == 0xf0) return false
         return true
     }
 }
