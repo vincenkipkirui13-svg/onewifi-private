@@ -36,6 +36,8 @@ internal object HomeGatewayEgressPolicy {
         if (a == 172 && b in 16..31) return false
         if (a == 192 && (b == 0 || b == 168)) return false
         if (a == 192 && b == 88 && c == 99) return false
+        // AMT relay anycast is special-use, not general public unicast.
+        if (a == 192 && b == 52 && c == 193) return false
         // AS112-v4 and other special-use destinations are not public egress.
         if (a == 192 && b == 31 && c == 196) return false
         if (a == 192 && b == 175 && c == 48) return false
