@@ -76,13 +76,21 @@ internal class HomeGatewayEgressSocketFactory(context: Context) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
                 !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         ) { "Outbound gateway sockets require validated physical home Wi-Fi." }
+        // A missing active network or missing capabilities is not evidence
+        // that the selected Wi-Fi is still the device's usable default route.
+        // Fail closed rather than accepting an ambiguous network transition.
         val active = connectivityManager.activeNetwork
-        if (active != null) {
-            val activeCapabilities = connectivityManager.getNetworkCapabilities(active)
-            check(active == network &&
-                activeCapabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
-            ) { "The active network changed; home gateway egress is blocked." }
+        check(active != null && active == network) {
+            "The active network changed or is unavailable; home gateway egress is blocked."
         }
+        val activeCapabilities = connectivityManager.getNetworkCapabilities(active)
+        check(
+            activeCapabilities != null &&
+                activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                activeCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                activeCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        ) { "The active network is not validated physical home Wi-Fi; gateway egress is blocked." }
         return network
     }
 
