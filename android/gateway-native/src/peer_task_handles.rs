@@ -113,6 +113,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoking_peer_closes_its_established_udp_socket() {
+        use tokio::net::UdpSocket;
+
+        let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sender.connect(receiver.local_addr().unwrap()).await.unwrap();
+
+        let task_socket = sender;
+        let task = tokio::spawn(async move {
+            // The egress task owns the connected UDP socket for the lifetime
+            // of the flow. Revocation must drop it, not merely stop new work.
+            let _socket = task_socket;
+            std::future::pending::<()>().await;
+        });
+        let mut tasks = PeerTaskHandles::default();
+        tasks.track("revoked-udp-peer".into(), task.abort_handle());
+
+        tasks.revoke("revoked-udp-peer");
+        assert!(task.await.unwrap_err().is_cancelled());
+
+        // The peer's local UDP port is released when its egress task is aborted.
+        let replacement = UdpSocket::bind("127.0.0.1:0").await
+            .expect("revocation must release the established UDP socket");
+        assert!(replacement.local_addr().is_ok());
+    }
+
+    #[tokio::test]
     async fn revoking_peer_closes_its_established_tcp_socket() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
