@@ -46,6 +46,20 @@ fn establish_peer(
     remote
 }
 
+fn set_ipv4_header_checksum(packet: &mut [u8]) {
+    assert!(packet.len() >= 20);
+    packet[10] = 0;
+    packet[11] = 0;
+    let mut sum = 0u32;
+    for word in packet[..20].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
 fn send_raw_inner(
     remote: &mut Tunn,
     registry: &mut MultiPeerSessionRegistry,
@@ -73,6 +87,7 @@ fn send_inner(
     inner[9] = 1;
     inner[12..16].copy_from_slice(&claimed_source);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    set_ipv4_header_checksum(&mut inner);
     send_raw_inner(remote, registry, source, &inner)
 }
 
@@ -235,6 +250,7 @@ fn udp_inner(source: [u8; 4], source_port: u16) -> Vec<u8> {
     packet[20..22].copy_from_slice(&source_port.to_be_bytes());
     packet[22..24].copy_from_slice(&53u16.to_be_bytes());
     packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+    set_ipv4_header_checksum(&mut packet);
     packet
 }
 
