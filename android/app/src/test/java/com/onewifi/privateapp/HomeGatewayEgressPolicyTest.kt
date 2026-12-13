@@ -26,6 +26,7 @@ class HomeGatewayEgressPolicyTest {
         val blocked = listOf(
             "::", "::1", "fe80::1", "fc00::1", "ff02::1",
             "2001:db8::1", "2001::1", "2001:1::1", "2002:c000:0204::1",
+            "64:ff9b::a00:1", "64:ff9b:1::a00:1",
             "3fff::1", "3fff:ffff::1"
         )
         blocked.forEach { address ->
