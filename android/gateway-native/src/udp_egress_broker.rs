@@ -516,4 +516,46 @@ mod tests {
         assert_eq!(broker.pending_count(), 0);
     }
 
+    #[tokio::test]
+    async fn poll_discards_queued_requests_invalidated_by_network_switch() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(31));
+        let stale_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-stale".into(),
+                    310,
+                    "1.1.1.1:53".parse().unwrap(),
+                    31,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // The request is already in the JNI queue, but its generation is
+        // retired before Android polls it. It must never be handed out.
+        broker.set_network_generation(32);
+        assert!(broker.poll_request().is_none());
+        assert!(stale_waiter.await.unwrap().is_err());
+
+        let current_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-current".into(),
+                    320,
+                    "8.8.8.8:53".parse().unwrap(),
+                    32,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let current = broker.poll_request().expect("current generation request should remain available");
+        assert_eq!(current.network_generation, 32);
+        assert_eq!(current.peer_public_key, "peer-current");
+        broker.revoke_peer("peer-current");
+        assert!(current_waiter.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
 }
