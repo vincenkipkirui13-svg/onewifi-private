@@ -49,13 +49,19 @@ async fn perform_udp_egress(
     let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd.into_raw_fd()) };
     std_socket.set_nonblocking(true).ok()?;
     let egress = UdpSocket::from_std(std_socket).ok()?;
-    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
+    // Read the complete UDP datagram before enforcing our supported payload
+    // limit. A buffer sized only to MAX_UDP_PAYLOAD would silently truncate a
+    // larger response and make the truncated bytes look like a valid datagram.
+    let mut response_payload = vec![0u8; 65_507];
     let exchange = async {
         egress.send(&payload).await?;
         let length = egress.recv(&mut response_payload).await?;
         Ok::<usize, io::Error>(length)
     };
     let response_len = timeout(Duration::from_secs(5), exchange).await.ok()?.ok()?;
+    if response_len > MAX_UDP_PAYLOAD {
+        return None;
+    }
     build_udp_reply(
         remote, local, remote_port, local_port, &response_payload[..response_len],
     )
