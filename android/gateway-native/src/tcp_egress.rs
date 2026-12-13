@@ -164,6 +164,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_budget_allows_transfers_larger_than_the_old_one_megabyte_cap() {
+        let (mut client, bridge_client) = duplex(16 * 1024);
+        let (bridge_upstream, mut upstream) = duplex(16 * 1024);
+        let limits = TcpEgressLimits::default();
+        let request = vec![0x41; 1024 * 1024 + 1];
+        let reply = vec![0x52; 1024 * 1024 + 17];
+        let expected_request_len = request.len() as u64;
+        let expected_reply_len = reply.len() as u64;
+
+        let bridge = tokio::spawn(async move {
+            bridge_tcp_streams(bridge_client, bridge_upstream, limits).await
+        });
+
+        client.write_all(&request).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut received_request = Vec::new();
+        upstream.read_to_end(&mut received_request).await.unwrap();
+        assert_eq!(received_request, request);
+
+        upstream.write_all(&reply).await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut received_reply = Vec::new();
+        client.read_to_end(&mut received_reply).await.unwrap();
+        assert_eq!(received_reply, reply);
+
+        let report = bridge.await.unwrap().expect("larger bounded transfer succeeds");
+        assert_eq!(report.client_to_upstream_bytes, expected_request_len);
+        assert_eq!(report.upstream_to_client_bytes, expected_reply_len);
+    }
+
+    #[tokio::test]
     async fn rejects_zero_and_excessive_limits_before_copying() {
         let (client, bridge_client) = duplex(64);
         let (bridge_upstream, upstream) = duplex(64);
