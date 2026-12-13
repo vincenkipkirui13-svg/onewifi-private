@@ -105,7 +105,8 @@ internal object HomeGatewayIpv4AddressParser {
     fun parse(value: String): InetAddress {
         val parts = value.split('.')
         require(parts.size == 4) { "Egress destination must be a dotted-decimal IPv4 literal." }
-        val octets = parts.map { part ->
+        val octets = ByteArray(4) { index ->
+            val part = parts[index]
             require(part.isNotEmpty() && part.all { it in '0'..'9' }) {
                 "Egress destination contains a non-decimal IPv4 octet."
             }
