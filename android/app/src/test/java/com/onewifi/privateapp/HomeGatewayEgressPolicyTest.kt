@@ -22,7 +22,10 @@ class HomeGatewayEgressPolicyTest {
     }
 
     @Test fun rejectsNonGlobalIpv6Ranges() {
-        val blocked = listOf("::", "::1", "fe80::1", "fc00::1", "ff02::1", "2001:db8::1")
+        val blocked = listOf(
+            "::", "::1", "fe80::1", "fc00::1", "ff02::1",
+            "2001:db8::1", "2001::1", "2001:1::1", "2002:c000:0204::1"
+        )
         blocked.forEach { address ->
             assertFalse("$address must be blocked", HomeGatewayEgressPolicy.isPublicUnicast(InetAddress.getByName(address)))
         }
