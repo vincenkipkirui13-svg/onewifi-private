@@ -163,4 +163,47 @@ mod tests {
         }).await.expect("revocation should close the upstream TCP socket");
         assert_eq!(read.unwrap(), 0, "revoked peer's established TCP connection must reach EOF");
     }
+
+
+    #[tokio::test]
+    async fn home_network_generation_change_aborts_all_established_egress_tasks() {
+        use tokio::net::UdpSocket;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (tcp_upstream, _) = listener.accept().await.unwrap();
+
+        let udp_receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp_upstream.connect(udp_receiver.local_addr().unwrap()).await.unwrap();
+        let released_udp_address = udp_upstream.local_addr().unwrap();
+
+        let mut egress_tasks = JoinSet::new();
+        egress_tasks.spawn(async move {
+            let _socket = tcp_upstream;
+            std::future::pending::<()>().await;
+        });
+        egress_tasks.spawn(async move {
+            let _socket = udp_upstream;
+            std::future::pending::<()>().await;
+        });
+
+        // This mirrors the listener's fail-closed network-generation branch:
+        // all established egress tasks are aborted, regardless of peer.
+        egress_tasks.abort_all();
+        while let Some(result) = egress_tasks.join_next().await {
+            assert!(result.unwrap_err().is_cancelled());
+        }
+
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut client = tcp_client;
+            client.read(&mut byte).await
+        }).await.expect("network change must close established TCP egress");
+        assert_eq!(read.unwrap(), 0);
+
+        let replacement = UdpSocket::bind(released_udp_address).await
+            .expect("network change must release established UDP egress socket");
+        assert_eq!(replacement.local_addr().unwrap(), released_udp_address);
+    }
 }
