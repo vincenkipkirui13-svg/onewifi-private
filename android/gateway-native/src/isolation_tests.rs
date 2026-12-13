@@ -500,6 +500,7 @@ async fn authenticated_wireguard_tcp_egress_bridges_real_socket_and_encrypts_rep
     use crate::udp_egress_broker::{EgressProtocol, UdpEgressBroker};
     use crate::udp_listener::perform_tcp_egress;
     use etherparse::{PacketBuilder, PacketHeaders, TransportHeader};
+    use futures::{SinkExt, StreamExt};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::os::fd::IntoRawFd;
     use std::sync::Arc;
