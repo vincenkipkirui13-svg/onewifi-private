@@ -1,10 +1,14 @@
 package com.onewifi.privateapp
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFailsWith
 import org.junit.Test
 
 class GatewayEgressRequestTest {
+  private fun assertInvalid(block: () -> Unit) {
+    var rejected = false
+    try { block() } catch (_: IllegalArgumentException) { rejected = true }
+    assertEquals(true, rejected)
+  }
     private fun request(
         protocol: String = "udp",
         requestId: Long = 12L,
@@ -21,7 +25,7 @@ class GatewayEgressRequestTest {
     }
 
     @Test fun rejectsUnsupportedProtocolsAndInvalidRequestIdentifiers() {
-        assertFailsWith<IllegalArgumentException> { request(protocol = "icmp").validate(7L, 10_000L) }
+        assertInvalid { request(protocol = "icmp").validate(7L, 10_000L) }
         assertFailsWith<IllegalArgumentException> { request(requestId = 0L).validate(7L, 10_000L) }
         assertFailsWith<IllegalArgumentException> { request(requestId = -1L).validate(7L, 10_000L) }
     }
