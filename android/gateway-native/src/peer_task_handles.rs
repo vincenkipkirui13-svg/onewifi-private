@@ -119,6 +119,7 @@ mod tests {
         let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         sender.connect(receiver.local_addr().unwrap()).await.unwrap();
+        let released_address = sender.local_addr().unwrap();
 
         let task_socket = sender;
         let task = tokio::spawn(async move {
@@ -133,10 +134,10 @@ mod tests {
         tasks.revoke("revoked-udp-peer");
         assert!(task.await.unwrap_err().is_cancelled());
 
-        // The peer's local UDP port is released when its egress task is aborted.
-        let replacement = UdpSocket::bind("127.0.0.1:0").await
+        // The peer's exact local UDP port is released when its egress task is aborted.
+        let replacement = UdpSocket::bind(released_address).await
             .expect("revocation must release the established UDP socket");
-        assert!(replacement.local_addr().is_ok());
+        assert_eq!(replacement.local_addr().unwrap(), released_address);
     }
 
     #[tokio::test]
