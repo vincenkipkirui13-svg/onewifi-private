@@ -189,6 +189,39 @@ fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
     sum == 0xffff
 }
 
+/// Validate TCP/UDP checksums against the IPv4 pseudo-header.
+/// IPv4 UDP explicitly permits a zero checksum; TCP does not.
+fn transport_checksum_valid(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: u8,
+    segment: &[u8],
+) -> bool {
+    if protocol == 17 && segment.len() >= 8 && segment[6] == 0 && segment[7] == 0 {
+        return true;
+    }
+    let mut sum = 0u64;
+    let mut add_words = |bytes: &[u8]| {
+        for word in bytes.chunks(2) {
+            let value = if word.len() == 2 {
+                u16::from_be_bytes([word[0], word[1]])
+            } else {
+                u16::from_be_bytes([word[0], 0])
+            };
+            sum += u64::from(value);
+        }
+    };
+    add_words(&source.octets());
+    add_words(&destination.octets());
+    add_words(&[0, protocol]);
+    add_words(&(segment.len() as u16).to_be_bytes());
+    add_words(segment);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
 /// Fragmentation is rejected until reassembly is explicitly implemented.
 fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
@@ -232,6 +265,9 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
             if tcp_header_len < 20 || tcp_header_len > transport.len() {
                 return Err("Invalid TCP header length.");
             }
+            if !transport_checksum_valid(source, destination, 6, transport) {
+                return Err("TCP checksum is invalid.");
+            }
             (Protocol::Tcp,
              u16::from_be_bytes([transport[0], transport[1]]),
              u16::from_be_bytes([transport[2], transport[3]]))
@@ -243,6 +279,9 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
             let udp_len = usize::from(u16::from_be_bytes([transport[4], transport[5]]));
             if udp_len != transport.len() || udp_len < 8 {
                 return Err("Invalid UDP length.");
+            }
+            if !transport_checksum_valid(source, destination, 17, transport) {
+                return Err("UDP checksum is invalid.");
             }
             (Protocol::Udp,
              u16::from_be_bytes([transport[0], transport[1]]),
@@ -294,7 +333,55 @@ mod tests {
         }
         let checksum = !(sum as u16);
         bytes[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+        // Construct valid transport checksums so policy tests exercise the
+        // same validation path as packets emitted by a real tunnel peer.
+        let transport = &bytes[20..];
+        let mut pseudo_sum = 0u64;
+        for word in source.octets().chunks(2)
+            .chain(destination.octets().chunks(2))
+            .chain([[0, protocol].as_slice().chunks(2)].into_iter().flatten())
+            .chain((transport.len() as u16).to_be_bytes().chunks(2))
+            .chain(transport.chunks(2))
+        {
+            let value = if word.len() == 2 { u16::from_be_bytes([word[0], word[1]]) }
+                else { u16::from_be_bytes([word[0], 0]) };
+            pseudo_sum += u64::from(value);
+        }
+        while (pseudo_sum >> 16) != 0 {
+            pseudo_sum = (pseudo_sum & 0xffff) + (pseudo_sum >> 16);
+        }
+        let mut transport_checksum = !(pseudo_sum as u16);
+        if transport_checksum == 0 { transport_checksum = 0xffff; }
+        let checksum_offset = if protocol == 6 { 36 } else { 26 };
+        bytes[checksum_offset..checksum_offset + 2]
+            .copy_from_slice(&transport_checksum.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn rejects_invalid_tcp_and_udp_transport_checksums() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+
+        let mut bad_tcp = packet(6, A_IP, SERVER_IP, 41000, 443);
+        bad_tcp[36] ^= 0x01;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_tcp, now).is_err());
+
+        let mut bad_udp = packet(17, A_IP, SERVER_IP, 41001, 53);
+        bad_udp[26] ^= 0x01;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_udp, now).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn accepts_ipv4_udp_packets_with_checksum_disabled() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let mut packet = packet(17, A_IP, SERVER_IP, 41002, 53);
+        packet[26] = 0;
+        packet[27] = 0;
+        policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
     }
 
     #[test]
