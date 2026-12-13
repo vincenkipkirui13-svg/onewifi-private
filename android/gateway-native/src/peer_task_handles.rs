@@ -109,7 +109,7 @@ mod tests {
         tasks.prune_all_finished();
 
         assert!(!tasks.active_counts().contains_key("panicked-peer"));
-        assert!(tasks.prune_finished("panicked-peer"));
+        assert!(!tasks.prune_finished("panicked-peer"), "the panicked peer entry was already removed");
     }
 
     #[tokio::test]
