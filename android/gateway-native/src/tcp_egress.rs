@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 pub const TCP_EGRESS_BUFFER_BYTES: usize = 1024;
-pub const MAX_TCP_EGRESS_BYTES_PER_DIRECTION: u64 = 1024 * 1024;
+pub const MAX_TCP_EGRESS_BYTES_PER_DIRECTION: u64 = 256 * 1024 * 1024;
 pub const MAX_TCP_EGRESS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Eq, PartialEq)]
