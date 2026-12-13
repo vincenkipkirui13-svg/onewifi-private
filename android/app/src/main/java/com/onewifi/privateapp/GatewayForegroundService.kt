@@ -237,28 +237,31 @@ internal class GatewayForegroundService : Service() {
                 var protocol = "unknown"
                 try {
                     val request = JSONObject(encoded)
-                    protocol = request.getString("protocol")
-                    check(protocol == "udp" || protocol == "tcp") { "Unsupported egress transport." }
-                    val requestId = request.getLong("requestId")
-                    val generation = request.getLong("networkGeneration")
-                    check(generation == networkGeneration.get()) {
-                        "Egress request belongs to an obsolete home Wi-Fi generation."
-                    }
-                    val destination = HomeGatewayIpv4AddressParser.parse(request.getString("destinationIp"))
-                    val port = request.getInt("destinationPort")
-                    check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
-                        "Egress request expired before socket creation."
-                    }
+                    val validated = GatewayEgressRequest(
+                        protocol = request.getString("protocol"),
+                        requestId = request.getLong("requestId"),
+                        networkGeneration = request.getLong("networkGeneration"),
+                        destinationIp = request.getString("destinationIp"),
+                        destinationPort = request.getInt("destinationPort"),
+                        deadlineUnixMs = request.getLong("deadlineUnixMs")
+                    )
+                    protocol = validated.protocol
+                    val destination = validated.validate(
+                        expectedNetworkGeneration = networkGeneration.get(),
+                        nowUnixMs = System.currentTimeMillis()
+                    )
                     val bound = if (protocol == "tcp") {
-                        factory.createTcpSocket(destination, port)
+                        factory.createTcpSocket(destination, validated.destinationPort)
                     } else {
-                        factory.createUdpSocket(destination, port)
+                        factory.createUdpSocket(destination, validated.destinationPort)
                     }
                     detachedFd = bound.fileDescriptor
-                    check(generation == networkGeneration.get()) {
+                    check(validated.networkGeneration == networkGeneration.get()) {
                         "Home Wi-Fi changed while the egress socket was being created."
                     }
-                    NativeGatewayBridge.submitEgressSocket(handle, requestId, generation, detachedFd)
+                    NativeGatewayBridge.submitEgressSocket(
+                        handle, validated.requestId, validated.networkGeneration, detachedFd
+                    )
                     transferred = true
                 } catch (error: Exception) {
                     android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
