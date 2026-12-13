@@ -186,7 +186,12 @@ impl UdpEgressBroker {
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "UDP broker unavailable."))?;
         let entry = pending.get(&request_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "UDP request is no longer pending."))?;
-        if entry.network_generation != network_generation || entry.deadline <= Instant::now() {
+        // Re-check the generation while holding the same lock used by
+        // set_network_generation. The earlier atomic check alone leaves a
+        // race where a network switch can occur before this pending lookup.
+        if self.network_generation.load(Ordering::Acquire) != network_generation
+            || entry.network_generation != network_generation
+            || entry.deadline <= Instant::now() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "UDP request expired or belongs to an old network."));
         }
         // From this point, even a failed oneshot send drops and closes the FD.
