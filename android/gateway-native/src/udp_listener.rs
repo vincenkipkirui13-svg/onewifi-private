@@ -52,6 +52,33 @@ static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
+/// Allocate a process-unique nonzero flow ID without ever wrapping or reusing
+/// an earlier identifier. Exhaustion fails closed for new flows.
+fn next_flow_id(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    counter.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1).filter(|next| *next != 0),
+    ).ok().filter(|allocated| *allocated != 0)
+}
+
+#[cfg(test)]
+mod flow_identifier_tests {
+    use super::next_flow_id;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn flow_identifiers_are_nonzero_and_never_wrap_or_reuse() {
+        let counter = AtomicU64::new(1);
+        assert_eq!(next_flow_id(&counter), Some(1));
+        assert_eq!(next_flow_id(&counter), Some(2));
+
+        counter.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(next_flow_id(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+}
+
 
 pub(crate) async fn perform_udp_egress(
     broker: Arc<UdpEgressBroker>,
@@ -403,8 +430,7 @@ async fn run_udp_listener_inner(
                                 let peer_task_count = tcp_peer_task_counts.get(&peer_public_key).copied().unwrap_or(0);
                                 if flow_is_owned && peer_task_count < MAX_PENDING_PER_PEER {
                                     if let Some(broker) = egress_broker.as_ref() {
-                                        let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
-                                        if flow_id != 0 {
+                                        if let Some(flow_id) = next_flow_id(&NEXT_TCP_FLOW_ID) {
                                             let task_peer = peer_public_key.clone();
                                             let map_peer = peer_public_key.clone();
                                             let broker = Arc::clone(broker);
@@ -420,6 +446,8 @@ async fn run_udp_listener_inner(
                                                 (task_peer, result)
                                             });
                                             tcp_peer_tasks.track(map_peer, abort_handle);
+                                        } else {
+                                            tracing::warn!("TCP egress flow identifiers are exhausted; rejecting new flow.");
                                         }
                                     }
                                 }
@@ -489,17 +517,20 @@ async fn run_udp_listener_inner(
                                         {
                                             let payload = payload.to_vec();
                                             let broker = Arc::clone(broker);
-                                            let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
-                                            let task_peer = peer_public_key.clone();
-                                            let map_peer = peer_public_key.clone();
-                                            let abort_handle = udp_egress_tasks.spawn(async move {
-                                                let result = perform_udp_egress(
-                                                    broker, peer_public_key, flow_id, remote, remote_port,
-                                                    local, local_port, payload,
-                                                ).await;
-                                                (task_peer, result)
-                                            });
-                                            udp_peer_tasks.track(map_peer, abort_handle);
+                                            if let Some(flow_id) = next_flow_id(&NEXT_UDP_FLOW_ID) {
+                                                let task_peer = peer_public_key.clone();
+                                                let map_peer = peer_public_key.clone();
+                                                let abort_handle = udp_egress_tasks.spawn(async move {
+                                                    let result = perform_udp_egress(
+                                                        broker, peer_public_key, flow_id, remote, remote_port,
+                                                        local, local_port, payload,
+                                                    ).await;
+                                                    (task_peer, result)
+                                                });
+                                                udp_peer_tasks.track(map_peer, abort_handle);
+                                            } else {
+                                                tracing::warn!("UDP egress flow identifiers are exhausted; rejecting new flow.");
+                                            }
                                         }
                                     }
                                 }
