@@ -1475,8 +1475,8 @@ mod tcp_broker_bridge_integration_tests {
         assert_eq!(response, b"onewifi-integrated-response");
 
         let report = bridge.await.unwrap().expect("integrated TCP bridge should complete");
-        assert_eq!(report.client_to_upstream_bytes, 25);
-        assert_eq!(report.upstream_to_client_bytes, 26);
+        assert_eq!(report.client_to_upstream_bytes, 26);
+        assert_eq!(report.upstream_to_client_bytes, 27);
         upstream_server.await.unwrap();
         assert_eq!(broker.pending_count(), 0);
     }
