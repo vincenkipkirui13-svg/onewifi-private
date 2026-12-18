@@ -119,9 +119,59 @@ pub(crate) async fn perform_udp_egress(
 /// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
 /// responses can be safely signalled as truncated so clients retry over TCP;
 /// arbitrary UDP protocols are never silently truncated.
+/// Parse one DNS name and return (next encoded offset, expanded wire length).
+/// Compression pointers must point backward, are recursively validated, and
+/// are bounded to prevent loops or names longer than the DNS 255-byte limit.
+fn dns_name_end(message: &[u8], start: usize, depth: usize) -> Option<(usize, usize)> {
+    if depth > 16 {
+        return None;
+    }
+    let mut offset = start;
+    let mut expanded_length = 0usize;
+    let mut labels = 0usize;
+    loop {
+        let length = *message.get(offset)?;
+        if length == 0 {
+            expanded_length = expanded_length.checked_add(1)?;
+            offset = offset.checked_add(1)?;
+            break;
+        }
+        if length & 0xc0 == 0xc0 {
+            let pointer_low = *message.get(offset.checked_add(1)?)?;
+            let pointer = (usize::from(length & 0x3f) << 8) | usize::from(pointer_low);
+            if pointer >= offset || pointer < 12 {
+                return None;
+            }
+            let (_, pointed_length) = dns_name_end(message, pointer, depth + 1)?;
+            expanded_length = expanded_length.checked_add(pointed_length)?;
+            offset = offset.checked_add(2)?;
+            break;
+        }
+        if length & 0xc0 != 0 || length > 63 {
+            return None;
+        }
+        let label_length = usize::from(length);
+        offset = offset.checked_add(1 + label_length)?;
+        if offset > message.len() {
+            return None;
+        }
+        expanded_length = expanded_length.checked_add(1 + label_length)?;
+        if expanded_length > 255 {
+            return None;
+        }
+        labels += 1;
+        if labels > 127 {
+            return None;
+        }
+    }
+    if expanded_length > 255 {
+        return None;
+    }
+    Some((offset, expanded_length))
+}
+
 /// Return the end of the complete DNS question section, validating every
-/// encoded name and its QTYPE/QCLASS. Compression pointers are accepted as
-/// two-byte terminators; malformed or incomplete questions are rejected.
+/// encoded name and its QTYPE/QCLASS. Malformed or incomplete questions are rejected.
 fn dns_question_end(message: &[u8]) -> Option<usize> {
     if message.len() < 12 {
         return None;
@@ -129,36 +179,9 @@ fn dns_question_end(message: &[u8]) -> Option<usize> {
     let question_count = u16::from_be_bytes([message[4], message[5]]);
     let mut offset = 12usize;
     for _ in 0..question_count {
-        let mut labels = 0usize;
-        loop {
-            let length = *message.get(offset)?;
-            if length == 0 {
-                offset = offset.checked_add(1)?;
-                break;
-            }
-            if length & 0xc0 == 0xc0 {
-                let pointer_low = *message.get(offset.checked_add(1)?)?;
-                let pointer = (usize::from(length & 0x3f) << 8) | usize::from(pointer_low);
-                if pointer >= offset || pointer < 12 {
-                    return None;
-                }
-                offset = offset.checked_add(2)?;
-                break;
-            }
-            if length & 0xc0 != 0 || length > 63 {
-                return None;
-            }
-            offset = offset.checked_add(1 + usize::from(length))?;
-            if offset > message.len() {
-                return None;
-            }
-            labels += 1;
-            if labels > 127 {
-                return None;
-            }
-        }
+        let (name_end, _) = dns_name_end(message, offset, 0)?;
         // Each question ends with a two-byte QTYPE and two-byte QCLASS.
-        offset = offset.checked_add(4)?;
+        offset = name_end.checked_add(4)?;
         if offset > message.len() {
             return None;
         }
@@ -814,6 +837,28 @@ mod udp_egress_packet_tests {
         let mut wrong_udp_length = valid;
         wrong_udp_length[24..26].copy_from_slice(&7u16.to_be_bytes());
         assert!(parse_unfragmented_udp(&wrong_udp_length).is_none());
+    }
+
+    #[test]
+    fn dns_question_parser_rejects_names_longer_than_protocol_limit() {
+        let mut message = vec![0u8; 12];
+        message[4..6].copy_from_slice(&1u16.to_be_bytes());
+        // Four 63-byte labels exceed the DNS 255-byte expanded-name limit.
+        for _ in 0..4 {
+            message.push(63);
+            message.extend(std::iter::repeat_n(b'a', 63));
+        }
+        message.push(0);
+        message.extend_from_slice(&[0, 1, 0, 1]);
+        assert!(dns_question_end(&message).is_none());
+    }
+
+    #[test]
+    fn dns_question_parser_rejects_compression_pointer_loops() {
+        let mut message = vec![0u8; 12];
+        message[4..6].copy_from_slice(&1u16.to_be_bytes());
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        assert!(dns_question_end(&message).is_none());
     }
 
     #[test]
