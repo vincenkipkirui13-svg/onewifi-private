@@ -80,13 +80,16 @@ fn send_inner(
     source: SocketAddr,
     claimed_source: [u8; 4],
 ) -> GatewayPacketResult {
-    let mut inner = vec![0u8; 20];
+    let mut inner = vec![0u8; 28];
     inner[0] = 0x45;
-    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
     inner[8] = 64;
-    inner[9] = 1;
+    inner[9] = 17; // UDP is an explicitly supported egress protocol.
     inner[12..16].copy_from_slice(&claimed_source);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    inner[22..24].copy_from_slice(&53u16.to_be_bytes());
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
     set_ipv4_header_checksum(&mut inner);
     send_raw_inner(remote, registry, source, &inner)
 }
@@ -202,13 +205,16 @@ fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
     assert_eq!(registry.peer_endpoint(&peer_public), Some(endpoint));
 
     // Keep a valid encrypted datagram from the old session for replay testing.
-    let mut inner = vec![0u8; 20];
+    let mut inner = vec![0u8; 28];
     inner[0] = 0x45;
-    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
     inner[8] = 64;
-    inner[9] = 1;
+    inner[9] = 17;
     inner[12..16].copy_from_slice(&[10, 77, 0, 2]);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    inner[22..24].copy_from_slice(&53u16.to_be_bytes());
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
     let mut encrypted_buffer = [0u8; 256];
     let stale_datagram = match remote.encapsulate(&inner, &mut encrypted_buffer) {
         TunnResult::WriteToNetwork(packet) => packet.to_vec(),
