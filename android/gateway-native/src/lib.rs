@@ -33,6 +33,7 @@ struct GatewayInstance {
     status: Arc<AtomicU8>,
     egress_broker: Arc<UdpEgressBroker>,
     peer_revoke_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    peer_add_tx: Option<tokio::sync::mpsc::Sender<udp_listener::PeerAddCommand>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -102,6 +103,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeCre
         status: Arc::new(AtomicU8::new(0)),
         egress_broker: Arc::new(UdpEgressBroker::new(1)),
         peer_revoke_tx: None,
+        peer_add_tx: None,
     }))) as usize as jlong
 }
 
@@ -126,7 +128,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeSet
 
     if !(1024..=65535).contains(&parsed.bind_ip_port.port())
         || parsed.peers.is_empty()
-        || parsed.peers.len() > multi_peer::MAX_PROTOTYPE_PEERS
+        || parsed.peers.len() > multi_peer::MAX_GATEWAY_PEERS
     {
         return java_string(&mut env, "Gateway listener or peer settings are invalid.");
     }
@@ -180,7 +182,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
     let instance = unsafe { &*(handle as usize as *mut Handle) };
 
-    let (mut config, shutdown_rx, status, egress_broker, peer_revoke_rx) = {
+    let (mut config, shutdown_rx, status, egress_broker, peer_revoke_rx, peer_add_rx) = {
         let mut state = match instance.lock() {
             Ok(state) => state,
             Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
@@ -193,14 +195,16 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         }
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
         let (peer_revoke_tx, peer_revoke_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (peer_add_tx, peer_add_rx) = tokio::sync::mpsc::channel(16);
         state.peer_revoke_tx = Some(peer_revoke_tx);
+        state.peer_add_tx = Some(peer_add_tx);
         let status = Arc::clone(&state.status);
         status.store(1, Ordering::Release);
         state.shutdown = Some(shutdown_tx);
         if state.stop_requested {
             if let Some(sender) = state.shutdown.take() { let _ = sender.send(()); }
         }
-        (config, shutdown_rx, status, Arc::clone(&state.egress_broker), peer_revoke_rx)
+        (config, shutdown_rx, status, Arc::clone(&state.egress_broker), peer_revoke_rx, peer_add_rx)
     };
 
     let mut registry = match MultiPeerSessionRegistry::new(&config.private_key) {
@@ -209,21 +213,21 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             registry
         },
         Err(_) => {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; }
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway private key is invalid.");
         }
     };
     for peer in config.peers.drain(..) {
         if registry.add_peer(&peer.public_key, &peer.assigned_address).is_err() {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Gateway peer configuration could not be loaded.");
         }
     }
 
     if std_socket.set_nonblocking(true).is_err() {
-        if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+        if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
         status.store(4, Ordering::Release);
         return java_string(&mut env, "Could not prepare the home UDP socket.");
     }
@@ -236,7 +240,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
     {
         Ok(runtime) => runtime,
         Err(_) => {
-            if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+            if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
             status.store(4, Ordering::Release);
             return java_string(&mut env, "Could not create the native gateway runtime.");
         }
@@ -247,7 +251,7 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
         let android_layer = match tracing_android::layer("ONEWIFI-Gateway") {
             Ok(layer) => layer,
             Err(_) => {
-                if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+                if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
                 status.store(4, Ordering::Release);
                 return java_string(&mut env, "Could not initialize native gateway logging.");
             }
@@ -296,10 +300,11 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRun
             Arc::clone(&status),
             egress_broker,
             peer_revoke_rx,
+            peer_add_rx,
         ).await
     });
 
-    if let Ok(mut state) = instance.lock() { state.shutdown = None; }
+    if let Ok(mut state) = instance.lock() { state.shutdown = None; state.peer_revoke_tx = None; state.peer_add_tx = None; }
     match result {
         Ok(()) => {
             status_after_run.store(3, Ordering::Release);
@@ -403,6 +408,49 @@ pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeRev
         return java_string(&mut env, "Gateway listener is not running.");
     }
     null_mut()
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_onewifi_privateapp_NativeGatewayBridge_nativeAddPeer(
+    mut env: JNIEnv,
+    _this: JObject,
+    handle: jlong,
+    peer_public_key: JString,
+    assigned_address: JString,
+) -> jstring {
+    if handle == 0 { return java_string(&mut env, "Gateway engine handle is invalid."); }
+    let peer: String = match env.get_string(&peer_public_key) {
+        Ok(value) => value.into(),
+        Err(_) => return java_string(&mut env, "Peer public key is invalid."),
+    };
+    let address: String = match env.get_string(&assigned_address) {
+        Ok(value) => value.into(),
+        Err(_) => return java_string(&mut env, "Assigned peer address is invalid."),
+    };
+    if peer.len() != 44 || address.len() > 15 || address.is_empty() {
+        return java_string(&mut env, "Peer installation parameters are invalid.");
+    }
+    let instance = unsafe { &*(handle as usize as *mut Handle) };
+    let sender = match instance.lock() {
+        Ok(state) => match state.peer_add_tx.as_ref() {
+            Some(sender) => sender.clone(),
+            None => return java_string(&mut env, "Gateway listener is not running."),
+        },
+        Err(_) => return java_string(&mut env, "Gateway engine state is unavailable."),
+    };
+    let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+    if sender.try_send(udp_listener::PeerAddCommand {
+        public_key: peer,
+        assigned_address: address,
+        reply: reply_tx,
+    }).is_err() {
+        return java_string(&mut env, "Gateway peer command queue is full or the listener is stopped.");
+    }
+    match reply_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+        Ok(Ok(())) => null_mut(),
+        Ok(Err(_)) => java_string(&mut env, "Native gateway rejected the peer assignment."),
+        Err(_) => java_string(&mut env, "Peer installation confirmation timed out; outcome is unknown."),
+    }
 }
 
 #[no_mangle]

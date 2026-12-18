@@ -1,9 +1,9 @@
-//! Bounded JNI hand-off for Wi-Fi-bound UDP egress sockets.
+//! Bounded JNI hand-off for Wi-Fi-bound TCP/UDP egress sockets.
 //!
-//! The native packet loop requests a connected UDP socket from Android. Kotlin
-//! polls requests, creates the socket on the selected physical Wi-Fi, and
-//! submits its duplicated descriptor. This module owns every accepted FD and
-//! rejects stale generations, duplicate completions, and unbounded work.
+//! The native packet loop requests a connected TCP or UDP socket from Android.
+//! Kotlin polls requests, creates the socket on the selected physical Wi-Fi,
+//! and submits its duplicated descriptor. This module owns every accepted FD
+//! and rejects stale generations, duplicate completions, and unbounded work.
 
 use std::collections::HashMap;
 use std::io;
@@ -61,14 +61,34 @@ impl UdpEgressBroker {
         }
     }
 
+    fn next_request_id(&self) -> io::Result<u64> {
+        // Never wrap the request counter: reusing an earlier identifier could
+        // let a delayed JNI completion target an unrelated future request.
+        self.next_id.fetch_update(
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+            |current| current.checked_add(1).filter(|next| *next != 0),
+        ).map_err(|_| io::Error::new(
+            io::ErrorKind::Other,
+            "UDP request identifier exhausted.",
+        ))
+    }
+
     pub fn current_network_generation(&self) -> u64 {
         self.network_generation.load(Ordering::Acquire)
     }
 
     pub fn set_network_generation(&self, generation: u64) {
-        self.network_generation.store(generation, Ordering::Release);
+        // Serialize the generation transition with socket acceptance. If the
+        // atomic were updated before taking this lock, submit_socket_fd could
+        // pass its final check just before the transition and still adopt an
+        // FD from the network that is being retired.
         if let Ok(mut pending) = self.pending.lock() {
+            self.network_generation.store(generation, Ordering::Release);
             pending.retain(|_, entry| entry.network_generation == generation);
+        } else {
+            // A poisoned pending map must never leave the old network marked current.
+            self.network_generation.store(generation, Ordering::Release);
         }
     }
 
@@ -91,16 +111,13 @@ impl UdpEgressBroker {
         destination: SocketAddr, network_generation: u64,
     ) -> io::Result<OwnedFd> {
         if peer_public_key.is_empty() || peer_public_key.len() > 128 || flow_id == 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid UDP flow owner."));
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid egress flow owner."));
         }
         if network_generation != self.network_generation.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::NetworkDown, "Home Wi-Fi generation changed."));
         }
 
-        let request_id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        if request_id == 0 {
-            return Err(io::Error::new(io::ErrorKind::Other, "UDP request identifier exhausted."));
-        }
+        let request_id = self.next_request_id()?;
         let (completion, receiver) = oneshot::channel();
         let deadline = Instant::now() + UDP_EGRESS_DEADLINE;
         {
@@ -115,7 +132,7 @@ impl UdpEgressBroker {
             let peer_count = pending.values()
                 .filter(|entry| entry.peer_public_key == peer_public_key).count();
             if pending.len() >= MAX_PENDING_UDP_EGRESS || peer_count >= MAX_PENDING_PER_PEER {
-                return Err(io::Error::new(io::ErrorKind::WouldBlock, "UDP egress capacity reached."));
+                return Err(io::Error::new(io::ErrorKind::WouldBlock, "Egress capacity reached."));
             }
             pending.insert(request_id, Pending {
                 peer_public_key: peer_public_key.clone(),
@@ -147,7 +164,7 @@ impl UdpEgressBroker {
             Ok(Err(_)) => Err(io::Error::new(io::ErrorKind::Interrupted, "UDP socket request was cancelled.")),
             Err(_) => {
                 if let Ok(mut pending) = self.pending.lock() { pending.remove(&request_id); }
-                Err(io::Error::new(io::ErrorKind::TimedOut, "Android UDP socket request timed out."))
+                Err(io::Error::new(io::ErrorKind::TimedOut, "Android egress socket request timed out."))
             }
         }
     }
@@ -186,7 +203,12 @@ impl UdpEgressBroker {
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "UDP broker unavailable."))?;
         let entry = pending.get(&request_id)
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "UDP request is no longer pending."))?;
-        if entry.network_generation != network_generation || entry.deadline <= Instant::now() {
+        // Re-check the generation while holding the same lock used by
+        // set_network_generation. The earlier atomic check alone leaves a
+        // race where a network switch can occur before this pending lookup.
+        if self.network_generation.load(Ordering::Acquire) != network_generation
+            || entry.network_generation != network_generation
+            || entry.deadline <= Instant::now() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "UDP request expired or belongs to an old network."));
         }
         // From this point, even a failed oneshot send drops and closes the FD.
@@ -215,6 +237,15 @@ mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, IntoRawFd};
 
+    #[test]
+    fn request_identifier_exhaustion_never_wraps_or_reuses_an_id() {
+        let broker = UdpEgressBroker::new(1);
+        broker.next_id.store(u64::MAX, Ordering::Relaxed);
+        let result = broker.next_request_id();
+        assert!(result.is_err(), "exhausted request IDs must fail rather than wrap");
+        assert_eq!(broker.next_id.load(Ordering::Relaxed), u64::MAX);
+    }
+
     #[tokio::test]
     async fn accepts_one_socket_for_the_matching_request_and_generation() {
         let broker = std::sync::Arc::new(UdpEgressBroker::new(7));
@@ -235,6 +266,75 @@ mod tests {
         // The accepted OwnedFd is dropped with the task result below.
         let result = waiting.await.unwrap();
         assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn duplicate_socket_submission_is_rejected_without_taking_the_second_fd() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(21));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-duplicate".into(),
+                    211,
+                    "1.1.1.1:443".parse().unwrap(),
+                    21,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("request should be queued");
+
+        let (first, _first_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        broker.submit_socket_fd(
+            request.request_id,
+            21,
+            first.into_raw_fd(),
+        ).expect("first submission should transfer ownership");
+
+        let (second, _second_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let second_fd = second.into_raw_fd();
+        let duplicate = broker.submit_socket_fd(request.request_id, 21, second_fd);
+        assert_eq!(duplicate.unwrap_err().kind(), io::ErrorKind::NotFound);
+        // A rejected duplicate remains caller-owned and must be closed by caller.
+        drop(unsafe { OwnedFd::from_raw_fd(second_fd) });
+
+        assert!(waiting.await.unwrap().is_ok());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn expired_request_rejects_late_socket_submission() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(22));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-expired".into(),
+                    221,
+                    "9.9.9.9:53".parse().unwrap(),
+                    22,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("request should be queued");
+        {
+            let mut pending = broker.pending.lock().unwrap();
+            pending.get_mut(&request.request_id).unwrap().deadline =
+                Instant::now() - Duration::from_millis(1);
+        }
+
+        let (late, _late_writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let late_fd = late.into_raw_fd();
+        let result = broker.submit_socket_fd(request.request_id, 22, late_fd);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        // Expired submissions do not transfer ownership to the native broker.
+        drop(unsafe { OwnedFd::from_raw_fd(late_fd) });
+
+        broker.set_network_generation(23);
+        assert!(waiting.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
     }
 
     #[tokio::test]
@@ -413,6 +513,170 @@ mod tests {
         assert!(broker.submit_socket_fd(request.request_id, 12, raw).is_err());
         // A rejected descriptor remains owned by the JNI caller.
         drop(unsafe { OwnedFd::from_raw_fd(raw) });
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_discards_queued_requests_invalidated_by_network_switch() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(31));
+        let stale_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-stale".into(),
+                    310,
+                    "1.1.1.1:53".parse().unwrap(),
+                    31,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        // The request is already in the JNI queue, but its generation is
+        // retired before Android polls it. It must never be handed out.
+        broker.set_network_generation(32);
+        assert!(broker.poll_request().is_none());
+        assert!(stale_waiter.await.unwrap().is_err());
+
+        let current_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-current".into(),
+                    320,
+                    "8.8.8.8:53".parse().unwrap(),
+                    32,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let current = broker.poll_request().expect("current generation request should remain available");
+        assert_eq!(current.network_generation, 32);
+        assert_eq!(current.peer_public_key, "peer-current");
+        broker.revoke_peer("peer-current");
+        assert!(current_waiter.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn poll_never_delivers_expired_or_revoked_queued_requests() {
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(41));
+        let expired_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-expired-queued".into(),
+                    411,
+                    "1.1.1.1:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        let revoked_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-revoked-queued".into(),
+                    412,
+                    "8.8.8.8:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+
+        let expired_id = broker.pending.lock().unwrap().iter()
+            .find(|(_, entry)| entry.peer_public_key == "peer-expired-queued")
+            .map(|(id, _)| *id).expect("expired request should be pending");
+        broker.pending.lock().unwrap().get_mut(&expired_id).unwrap().deadline =
+            Instant::now() - Duration::from_millis(1);
+        broker.revoke_peer("peer-revoked-queued");
+
+        // Both requests remain in the bounded channel but are no longer valid.
+        assert!(broker.poll_request().is_none());
+        assert!(expired_waiter.await.unwrap().is_err());
+        assert!(revoked_waiter.await.unwrap().is_err());
+        assert_eq!(broker.pending_count(), 0);
+
+        let valid_waiter = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_socket(
+                    "peer-valid-queued".into(),
+                    413,
+                    "9.9.9.9:53".parse().unwrap(),
+                    41,
+                ).await
+            })
+        };
+        tokio::task::yield_now().await;
+        let valid = broker.poll_request().expect("valid request must survive stale queue entries");
+        assert_eq!(valid.peer_public_key, "peer-valid-queued");
+        broker.revoke_peer("peer-valid-queued");
+        assert!(valid_waiter.await.unwrap().is_err());
+    }
+
+
+    #[tokio::test]
+    async fn tcp_broker_handoff_carries_a_real_bidirectional_tcp_exchange() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_address = server.local_addr().unwrap();
+        let server_task = std::thread::spawn(move || {
+            let (mut connection, _) = server.accept().unwrap();
+            let mut request = [0u8; 19];
+            connection.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"onewifi-tcp-request");
+            connection.write_all(b"onewifi-tcp-response").unwrap();
+        });
+
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(51));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "authenticated-tcp-peer".into(),
+                    5101,
+                    server_address,
+                    51,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native TCP flow should request a socket");
+        assert_eq!(request.protocol, EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "authenticated-tcp-peer");
+        assert_eq!(request.destination, server_address);
+
+        // Simulate Android creating a TCP socket on the selected network and
+        // transferring its duplicated descriptor through the JNI broker.
+        let android_socket = TcpStream::connect(server_address).unwrap();
+        android_socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(
+            request.request_id,
+            51,
+            android_socket.into_raw_fd(),
+        ).expect("current TCP socket descriptor should transfer to the native waiter");
+
+        let descriptor = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await.expect("native TCP socket request timed out")
+            .unwrap().expect("broker should return the accepted descriptor");
+        let std_stream = unsafe { TcpStream::from_raw_fd(descriptor.into_raw_fd()) };
+        std_stream.set_nonblocking(true).unwrap();
+        let mut upstream = tokio::net::TcpStream::from_std(std_stream).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            upstream.write_all(b"onewifi-tcp-request").await.unwrap();
+            let mut response = [0u8; 20];
+            upstream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"onewifi-tcp-response");
+        }).await.expect("bidirectional TCP exchange should complete");
+
+        server_task.join().unwrap();
         assert_eq!(broker.pending_count(), 0);
     }
 

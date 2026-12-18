@@ -9,11 +9,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Retrieves the authenticated home gateway's pending peer queue.
+ * Retrieves the authenticated home gateway's peer reconciliation queue.
  *
- * This is coordination only: receiving a peer record does not install a
- * WireGuard peer. The caller must not acknowledge installation until a
- * real gateway-side WireGuard server adapter confirms that operation.
+ * Queue records are untrusted coordination data. The foreground service
+ * reinstalls already-active assignments after process restarts and completes
+ * a signed one-time receipt only for newly pending assignments.
  */
 class GatewayPeerSyncApi {
     suspend fun fetchPendingPeers(
@@ -77,16 +77,18 @@ class GatewayPeerSyncApi {
                 val name = field(item, "device_name")
                 val publicKey = field(item, "public_key")
                 val address = field(item, "assigned_address")
+                val assignmentStatus = field(item, "assignment_status")
                 val validId = assignmentId.matches(Regex("^[0-9a-fA-F-]{36}$")) &&
                     deviceId.matches(Regex("^[0-9a-fA-F-]{36}$"))
                 val validName = name.isNotBlank() && name.length <= 64
                 val validKey = isCanonicalWireGuardPublicKey(publicKey)
                 val validAddress = isReservedPeerAddress(address)
-                if (!validId || !validName || !validKey || !validAddress) {
+                val validStatus = assignmentStatus == "pending_gateway_installation" || assignmentStatus == "active"
+                if (!validId || !validName || !validKey || !validAddress || !validStatus) {
                     rejectedCount += 1
                     continue
                 }
-                add(GatewayPendingPeer(assignmentId, deviceId, name, publicKey, address))
+                add(GatewayPendingPeer(assignmentId, deviceId, name, publicKey, address, assignmentStatus))
             }
         }
         val revokedPeers = buildList {
@@ -140,7 +142,8 @@ data class GatewayPendingPeer(
     val deviceId: String,
     val deviceName: String,
     val publicKey: String,
-    val assignedAddress: String
+    val assignedAddress: String,
+    val assignmentStatus: String
 )
 
 

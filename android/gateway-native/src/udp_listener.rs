@@ -1,8 +1,10 @@
-//! Shared UDP socket for the ONEWIFI home gateway.
+//! Shared UDP socket and bounded userspace packet path for the ONEWIFI home gateway.
 //!
 //! The listener authenticates WireGuard datagrams, injects validated IPv4
-//! packets into a bounded userspace stack, and encrypts only authorized reverse
-//! packets back to their owning peer. Physical-Wi-Fi egress is not attached yet.
+//! packets into the bounded stack, and brokers TCP/UDP egress through Android
+//! sockets bound to the selected physical home Wi-Fi. Unsupported IPv6,
+//! ICMP, fragmented UDP, and unapproved flows remain fail-closed. End-to-end
+//! tunnel and internet forwarding are not yet independently verified.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream as StdTcpStream};
@@ -12,7 +14,7 @@ use std::sync::{atomic::{AtomicU8, Ordering}, Arc};
 
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 use tokio::time::timeout;
-use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_UDP_EGRESS};
+use crate::udp_egress_broker::{UdpEgressBroker, MAX_PENDING_PER_PEER, MAX_PENDING_UDP_EGRESS};
 use tokio::sync::oneshot;
 use futures::{SinkExt, StreamExt};
 use tokio::time::{interval, MissedTickBehavior};
@@ -26,12 +28,59 @@ const MAX_DATAGRAM_SIZE: usize = 65_535;
 
 const MAX_UDP_PAYLOAD: usize = 1232;
 const MAX_PENDING_TCP_EGRESS: usize = 16;
+const MAX_PENDING_UDP_PER_PEER: usize = MAX_PENDING_PER_PEER;
+
+/// Abort a spawned task when its owning listener exits, including error paths.
+/// Tokio JoinHandle normally detaches its task when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Ensure the public listener state never remains Listening after any exit path.
+struct ListenerStatusGuard(Arc<AtomicU8>);
+
+impl Drop for ListenerStatusGuard {
+    fn drop(&mut self) {
+        self.0.store(3, Ordering::Release);
+    }
+}
 static NEXT_TCP_FLOW_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_UDP_FLOW_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(1);
 
+/// Allocate a process-unique nonzero flow ID without ever wrapping or reusing
+/// an earlier identifier. Exhaustion fails closed for new flows.
+fn next_flow_id(counter: &std::sync::atomic::AtomicU64) -> Option<u64> {
+    counter.fetch_update(
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+        |current| current.checked_add(1).filter(|next| *next != 0),
+    ).ok().filter(|allocated| *allocated != 0)
+}
 
-async fn perform_udp_egress(
+#[cfg(test)]
+mod flow_identifier_tests {
+    use super::next_flow_id;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn flow_identifiers_are_nonzero_and_never_wrap_or_reuse() {
+        let counter = AtomicU64::new(1);
+        assert_eq!(next_flow_id(&counter), Some(1));
+        assert_eq!(next_flow_id(&counter), Some(2));
+
+        counter.store(u64::MAX, Ordering::Relaxed);
+        assert_eq!(next_flow_id(&counter), None);
+        assert_eq!(counter.load(Ordering::Relaxed), u64::MAX);
+    }
+}
+
+
+pub(crate) async fn perform_udp_egress(
     broker: Arc<UdpEgressBroker>,
     peer_public_key: String,
     flow_id: u64,
@@ -47,20 +96,137 @@ async fn perform_udp_egress(
     let std_socket = unsafe { std::net::UdpSocket::from_raw_fd(fd.into_raw_fd()) };
     std_socket.set_nonblocking(true).ok()?;
     let egress = UdpSocket::from_std(std_socket).ok()?;
-    let mut response_payload = vec![0u8; MAX_UDP_PAYLOAD];
+    // Read the complete UDP datagram before enforcing our supported payload
+    // limit. A buffer sized only to MAX_UDP_PAYLOAD would silently truncate a
+    // larger response and make the truncated bytes look like a valid datagram.
+    let mut response_payload = vec![0u8; 65_507];
     let exchange = async {
         egress.send(&payload).await?;
         let length = egress.recv(&mut response_payload).await?;
         Ok::<usize, io::Error>(length)
     };
     let response_len = timeout(Duration::from_secs(5), exchange).await.ok()?.ok()?;
+    let bounded_response = bound_udp_response(
+        &payload,
+        &response_payload[..response_len],
+        remote_port,
+    )?;
     build_udp_reply(
-        remote, local, remote_port, local_port, &response_payload[..response_len],
+        remote, local, remote_port, local_port, &bounded_response,
     )
 }
 
+/// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
+/// responses can be safely signalled as truncated so clients retry over TCP;
+/// arbitrary UDP protocols are never silently truncated.
+/// Parse one DNS name and return (next encoded offset, expanded wire length).
+/// Compression pointers must point backward, are recursively validated, and
+/// are bounded to prevent loops or names longer than the DNS 255-byte limit.
+fn dns_name_end(message: &[u8], start: usize, depth: usize) -> Option<(usize, usize)> {
+    if depth > 16 {
+        return None;
+    }
+    let mut offset = start;
+    let mut expanded_length = 0usize;
+    let mut labels = 0usize;
+    loop {
+        let length = *message.get(offset)?;
+        if length == 0 {
+            expanded_length = expanded_length.checked_add(1)?;
+            offset = offset.checked_add(1)?;
+            break;
+        }
+        if length & 0xc0 == 0xc0 {
+            let pointer_low = *message.get(offset.checked_add(1)?)?;
+            let pointer = (usize::from(length & 0x3f) << 8) | usize::from(pointer_low);
+            if pointer >= offset || pointer < 12 {
+                return None;
+            }
+            let (_, pointed_length) = dns_name_end(message, pointer, depth + 1)?;
+            expanded_length = expanded_length.checked_add(pointed_length)?;
+            offset = offset.checked_add(2)?;
+            break;
+        }
+        if length & 0xc0 != 0 || length > 63 {
+            return None;
+        }
+        let label_length = usize::from(length);
+        offset = offset.checked_add(1 + label_length)?;
+        if offset > message.len() {
+            return None;
+        }
+        expanded_length = expanded_length.checked_add(1 + label_length)?;
+        if expanded_length > 255 {
+            return None;
+        }
+        labels += 1;
+        if labels > 127 {
+            return None;
+        }
+    }
+    if expanded_length > 255 {
+        return None;
+    }
+    Some((offset, expanded_length))
+}
 
-async fn perform_tcp_egress(
+/// Return the end of the complete DNS question section, validating every
+/// encoded name and its QTYPE/QCLASS. Malformed or incomplete questions are rejected.
+fn dns_question_end(message: &[u8]) -> Option<usize> {
+    if message.len() < 12 {
+        return None;
+    }
+    let question_count = u16::from_be_bytes([message[4], message[5]]);
+    let mut offset = 12usize;
+    for _ in 0..question_count {
+        let (name_end, _) = dns_name_end(message, offset, 0)?;
+        // Each question ends with a two-byte QTYPE and two-byte QCLASS.
+        offset = name_end.checked_add(4)?;
+        if offset > message.len() {
+            return None;
+        }
+    }
+    Some(offset)
+}
+
+/// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
+/// responses are reduced to a valid header and complete question section, so
+/// the TC signal never leaves a partial resource record in the datagram.
+fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Option<Vec<u8>> {
+    if response.len() <= MAX_UDP_PAYLOAD {
+        return Some(response.to_vec());
+    }
+    // Only DNS over UDP/53 has a defined truncation signal and TCP fallback.
+    if remote_port != 53 || request.len() < 12 || response.len() < 12 {
+        return None;
+    }
+    // Match transaction ID and opcode, require query -> response, and retain
+    // only a response to the exact question section sent by this peer.
+    if request[..2] != response[..2]
+        || request[2] & 0x80 != 0
+        || response[2] & 0x80 == 0
+        || (request[2] & 0x78) != (response[2] & 0x78)
+        || request[4..6] != response[4..6]
+    {
+        return None;
+    }
+    let request_question_end = dns_question_end(request)?;
+    let response_question_end = dns_question_end(response)?;
+    if request[12..request_question_end] != response[12..response_question_end]
+        || response_question_end > MAX_UDP_PAYLOAD
+    {
+        return None;
+    }
+    let mut truncated = response[..response_question_end].to_vec();
+    // DNS flags byte 2, bit 1 is TC (truncated response). Drop all answer,
+    // authority and additional records rather than cutting through an RR.
+    truncated[2] |= 0x02;
+    truncated[6..12].fill(0);
+    Some(truncated)
+}
+
+
+pub(crate) async fn perform_tcp_egress(
     broker: Arc<UdpEgressBroker>,
     peer_public_key: String,
     flow_id: u64,
@@ -81,6 +247,45 @@ async fn perform_tcp_egress(
     })
 }
 
+fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
+    if header.len() != 20 { return false; }
+    let mut sum = 0u32;
+    for word in header.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
+fn udp_checksum_valid(source: Ipv4Addr, destination: Ipv4Addr, udp: &[u8]) -> bool {
+    if udp.len() < 8 { return false; }
+    // IPv4 permits a zero UDP checksum. Any non-zero checksum must validate
+    // against the IPv4 pseudo-header and the complete UDP datagram.
+    if udp[6] == 0 && udp[7] == 0 { return true; }
+    let mut sum = 0u32;
+    let mut add_words = |bytes: &[u8]| {
+        for word in bytes.chunks(2) {
+            let value = if word.len() == 2 {
+                u16::from_be_bytes([word[0], word[1]])
+            } else {
+                u16::from_be_bytes([word[0], 0])
+            };
+            sum += u32::from(value);
+        }
+    };
+    add_words(&source.octets());
+    add_words(&destination.octets());
+    add_words(&[0, 17]);
+    add_words(&(udp.len() as u16).to_be_bytes());
+    add_words(udp);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
 fn parse_unfragmented_udp(
     packet: &[u8],
 ) -> Option<(Ipv4Addr, Ipv4Addr, u16, u16, &[u8])> {
@@ -89,11 +294,14 @@ fn parse_unfragmented_udp(
     }
     let header_len = usize::from(packet[0] & 0x0f) * 4;
     let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
-    if header_len < 20 || header_len + 8 > packet.len() || total_len != packet.len() {
+    // Only canonical 20-byte IPv4 headers are supported. Options, including
+    // source-route options, are not interpreted by this socket egress path.
+    if header_len != 20 || header_len + 8 > packet.len() || total_len != packet.len() {
         return None;
     }
     let fragment = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment & 0x3fff != 0 {
+    // Reject the reserved flag, MF, and non-zero fragment offsets; DF is valid.
+    if fragment & 0xbfff != 0 || !ipv4_header_checksum_valid(&packet[..header_len]) {
         return None;
     }
     let udp = &packet[header_len..total_len];
@@ -103,6 +311,9 @@ fn parse_unfragmented_udp(
     }
     let local = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
     let remote = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
+    if !udp_checksum_valid(local, remote, udp) {
+        return None;
+    }
     let local_port = u16::from_be_bytes([udp[0], udp[1]]);
     let remote_port = u16::from_be_bytes([udp[2], udp[3]]);
     if local_port == 0 || remote_port == 0 {
@@ -129,6 +340,12 @@ fn build_udp_reply(
     Some(packet)
 }
 
+
+pub struct PeerAddCommand {
+    pub public_key: String,
+    pub assigned_address: String,
+    pub reply: std::sync::mpsc::Sender<Result<(), String>>,
+}
 
 pub struct UdpProbeConfig {
     pub challenge_id: [u8; 16],
@@ -163,7 +380,8 @@ pub async fn run_udp_listener_on_socket(
     status: Arc<AtomicU8>,
 ) -> io::Result<()> {
     let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx).await
+    let (_add_tx, add_rx) = tokio::sync::mpsc::channel(16);
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, None, rx, add_rx).await
 }
 
 /// Android-only physical-Wi-Fi egress path. The broker is shared with JNI.
@@ -175,8 +393,9 @@ pub async fn run_udp_listener_on_socket_with_egress(
     status: Arc<AtomicU8>,
     broker: Arc<UdpEgressBroker>,
     peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations).await
+    run_udp_listener_inner(socket, registry, shutdown, probe, status, Some(broker), peer_revocations, peer_additions).await
 }
 
 async fn run_udp_listener_inner(
@@ -187,11 +406,15 @@ async fn run_udp_listener_inner(
     status: Arc<AtomicU8>,
     egress_broker: Option<Arc<UdpEgressBroker>>,
     mut peer_revocations: tokio::sync::mpsc::UnboundedReceiver<String>,
+    mut peer_additions: tokio::sync::mpsc::Receiver<PeerAddCommand>,
 ) -> io::Result<()> {
-    // The authenticated WireGuard ingress now feeds a bounded userspace
-    // IPv4 stack. TCP/UDP egress is intentionally not attached yet: packets
-    // that require an upstream socket remain unserved until Wi-Fi-bound socket
-    // integration is complete.
+    // Authenticated WireGuard ingress is admitted by the peer-bound flow
+    // policy. UDP payloads are sent through bounded Wi-Fi-bound socket tasks;
+    // TCP streams are accepted only for an admitted peer five-tuple and bridged
+    // through the same Android socket broker. Unsupported protocols, IPv6,
+    // fragments, stale network generations, and unowned return packets fail
+    // closed. End-to-end device tunnel and internet reachability still require
+    // real-network verification before vpnReady can be enabled.
     let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
         .stack_buffer_size(64)
         .udp_buffer_size(8)
@@ -211,10 +434,13 @@ async fn run_udp_listener_inner(
         io::ErrorKind::Other,
         "The gateway packet stack did not provide its TCP listener.",
     ))?;
-    let runner_task = tokio::spawn(runner);
+    let _runner_task = AbortOnDrop(tokio::spawn(runner));
     let (mut stack_sink, mut stack_stream) = stack.split();
 
     status.store(2, Ordering::Release);
+    // Covers normal shutdown, explicit network loss, and every early error
+    // return from socket I/O or packet-stack processing.
+    let _status_guard = ListenerStatusGuard(Arc::clone(&status));
     if let Some(config) = probe.as_ref() {
         let registration = registration_frame(config.challenge_id);
         socket.send_to(&registration, config.verifier_endpoint).await?;
@@ -225,17 +451,36 @@ async fn run_udp_listener_inner(
     let mut udp_peer_tasks = crate::peer_task_handles::PeerTaskHandles::default();
     let mut tcp_peer_tasks = crate::peer_task_handles::PeerTaskHandles::default();
     let mut tcp_peer_task_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    // A network-generation transition invalidates every established socket,
+    // not only requests still waiting in the JNI broker. The Android monitor
+    // also requests shutdown; this listener-side guard is an independent
+    // fail-closed backstop for active TCP/UDP bridges.
+    let initial_network_generation = egress_broker.as_ref().map(|broker| broker.current_network_generation());
     let mut timer = interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
     loop {
         tokio::select! {
             _ = &mut shutdown => {
-                runner_task.abort();
                 udp_egress_tasks.abort_all();
                 tcp_egress_tasks.abort_all();
                 status.store(3, Ordering::Release);
                 return Ok(());
+            }
+            addition = peer_additions.recv(), if !peer_additions.is_closed() => {
+                if let Some(command) = addition {
+                    // A timed-out JNI caller may retry after the listener already
+                    // applied the command. Treat only an exact key/address match as success.
+                    let result = if registry.peer_owns_address(
+                        &command.public_key,
+                        &command.assigned_address,
+                    ) {
+                        Ok(())
+                    } else {
+                        registry.add_peer(&command.public_key, &command.assigned_address)
+                    };
+                    let _ = command.reply.send(result);
+                }
             }
             revoked = peer_revocations.recv(), if !peer_revocations.is_closed() => {
                 if let Some(peer_public_key) = revoked {
@@ -250,8 +495,11 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = udp_egress_tasks.join_next(), if !udp_egress_tasks.is_empty() => {
+                // A JoinError (for example, a task panic) has no peer key.
+                // Prune all completed handles so failed tasks cannot accumulate
+                // and eventually exhaust the per-peer task budget.
+                udp_peer_tasks.prune_all_finished();
                 if let Some(Ok((peer_public_key, response))) = completed {
-                    udp_peer_tasks.prune_finished(&peer_public_key);
                     if let Some(response_packet) = response {
                         if registry.contains_peer(&peer_public_key) {
                             if let Ok((endpoint, encrypted)) =
@@ -264,14 +512,11 @@ async fn run_udp_listener_inner(
                 }
             }
             completed = tcp_egress_tasks.join_next(), if !tcp_egress_tasks.is_empty() => {
-                if let Some(Ok((peer_public_key, result))) = completed {
-                    if let Some(count) = tcp_peer_task_counts.get_mut(&peer_public_key) {
-                        *count = count.saturating_sub(1);
-                        if *count == 0 {
-                            tcp_peer_task_counts.remove(&peer_public_key);
-                        }
-                    }
-                    tcp_peer_tasks.prune_finished(&peer_public_key);
+                // Rebuild per-peer counts from live handles. This also handles
+                // JoinError, where the task's normal peer-tagged result is absent.
+                tcp_peer_tasks.prune_all_finished();
+                tcp_peer_task_counts = tcp_peer_tasks.active_counts();
+                if let Some(Ok((_peer_public_key, result))) = completed {
                     if let Err(error) = result {
                         tracing::debug!("A bounded authenticated TCP egress flow ended: {error}");
                     }
@@ -294,10 +539,9 @@ async fn run_udp_listener_inner(
                                     destination.port(),
                                 );
                                 let peer_task_count = tcp_peer_task_counts.get(&peer_public_key).copied().unwrap_or(0);
-                                if flow_is_owned && peer_task_count < 4 {
+                                if flow_is_owned && peer_task_count < MAX_PENDING_PER_PEER {
                                     if let Some(broker) = egress_broker.as_ref() {
-                                        let flow_id = NEXT_TCP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
-                                        if flow_id != 0 {
+                                        if let Some(flow_id) = next_flow_id(&NEXT_TCP_FLOW_ID) {
                                             let task_peer = peer_public_key.clone();
                                             let map_peer = peer_public_key.clone();
                                             let broker = Arc::clone(broker);
@@ -313,6 +557,8 @@ async fn run_udp_listener_inner(
                                                 (task_peer, result)
                                             });
                                             tcp_peer_tasks.track(map_peer, abort_handle);
+                                        } else {
+                                            tracing::warn!("TCP egress flow identifiers are exhausted; rejecting new flow.");
                                         }
                                     }
                                 }
@@ -375,20 +621,27 @@ async fn run_udp_listener_inner(
                                     if let Some((local, remote, local_port, remote_port, payload)) =
                                         parse_unfragmented_udp(&packet)
                                     {
-                                        if payload.len() <= MAX_UDP_PAYLOAD {
+                                        let peer_task_count = udp_peer_tasks.active_counts()
+                                            .get(&peer_public_key).copied().unwrap_or(0);
+                                        if payload.len() <= MAX_UDP_PAYLOAD
+                                            && peer_task_count < MAX_PENDING_UDP_PER_PEER
+                                        {
                                             let payload = payload.to_vec();
                                             let broker = Arc::clone(broker);
-                                            let flow_id = NEXT_UDP_FLOW_ID.fetch_add(1, Ordering::Relaxed);
-                                            let task_peer = peer_public_key.clone();
-                                            let map_peer = peer_public_key.clone();
-                                            let abort_handle = udp_egress_tasks.spawn(async move {
-                                                let result = perform_udp_egress(
-                                                    broker, peer_public_key, flow_id, remote, remote_port,
-                                                    local, local_port, payload,
-                                                ).await;
-                                                (task_peer, result)
-                                            });
-                                            udp_peer_tasks.track(map_peer, abort_handle);
+                                            if let Some(flow_id) = next_flow_id(&NEXT_UDP_FLOW_ID) {
+                                                let task_peer = peer_public_key.clone();
+                                                let map_peer = peer_public_key.clone();
+                                                let abort_handle = udp_egress_tasks.spawn(async move {
+                                                    let result = perform_udp_egress(
+                                                        broker, peer_public_key, flow_id, remote, remote_port,
+                                                        local, local_port, payload,
+                                                    ).await;
+                                                    (task_peer, result)
+                                                });
+                                                udp_peer_tasks.track(map_peer, abort_handle);
+                                            } else {
+                                                tracing::warn!("UDP egress flow identifiers are exhausted; rejecting new flow.");
+                                            }
                                         }
                                     }
                                 }
@@ -405,6 +658,18 @@ async fn run_udp_listener_inner(
                 }
             }
             _ = timer.tick() => {
+                if let (Some(broker), Some(initial_generation)) =
+                    (egress_broker.as_ref(), initial_network_generation)
+                {
+                    if broker.current_network_generation() != initial_generation {
+                        // Stop all established bridges before allowing any more
+                        // packets to be emitted through a retired home network.
+                        udp_egress_tasks.abort_all();
+                        tcp_egress_tasks.abort_all();
+                        status.store(3, Ordering::Release);
+                        return Ok(());
+                    }
+                }
                 for (endpoint, packet) in registry.poll_timers() {
                     socket.send_to(&packet, endpoint).await?;
                 }
@@ -462,6 +727,44 @@ mod udp_egress_exchange_tests {
         assert_eq!(payload, b"onewifi-udp-test");
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn oversized_non_dns_reply_is_dropped_through_native_udp_egress() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+        let request_payload = b"ordinary-udp-request".to_vec();
+        let oversized_response = vec![0xa5; MAX_UDP_PAYLOAD + 1];
+
+        let server_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+            server.send_to(&oversized_response, peer).await.unwrap();
+            length
+        });
+
+        let broker = Arc::new(UdpEgressBroker::new(1));
+        let egress_task = tokio::spawn(perform_udp_egress(
+            Arc::clone(&broker),
+            "authenticated-peer".to_string(),
+            78,
+            Ipv4Addr::LOCALHOST,
+            server_address.port(),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53001,
+            request_payload.clone(),
+        ));
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native task must request an Android socket");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 1, socket.into_raw_fd()).unwrap();
+
+        let result = timeout(Duration::from_secs(3), egress_task)
+            .await.unwrap().unwrap();
+        assert!(result.is_none(), "oversized non-DNS UDP must be dropped, never silently truncated");
+        assert_eq!(server_task.await.unwrap(), request_payload.len());
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +800,58 @@ mod udp_egress_packet_tests {
     }
 
     #[test]
+    fn rejects_ipv4_options_reserved_flags_and_invalid_header_checksum() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"query");
+        let mut reserved_flag = valid.clone();
+        reserved_flag[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        assert!(parse_unfragmented_udp(&reserved_flag).is_none());
+        let mut bad_checksum = valid.clone();
+        bad_checksum[8] ^= 1;
+        assert!(parse_unfragmented_udp(&bad_checksum).is_none());
+        let mut options = valid;
+        options[0] = 0x46;
+        assert!(parse_unfragmented_udp(&options).is_none());
+    }
+
+    #[test]
+    fn rejects_corrupt_udp_checksum_but_accepts_ipv4_zero_checksum() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let valid = make_udp_packet(local, remote, 53000, 53, b"dns-query");
+        assert!(parse_unfragmented_udp(&valid).is_some());
+
+        let mut corrupted = valid.clone();
+        *corrupted.last_mut().unwrap() ^= 1;
+        assert!(parse_unfragmented_udp(&corrupted).is_none());
+
+        let mut checksum_disabled = valid;
+        checksum_disabled[26] = 0;
+        checksum_disabled[27] = 0;
+        assert!(parse_unfragmented_udp(&checksum_disabled).is_some());
+    }
+
+    #[test]
+    fn accepts_ipv4_dont_fragment_flag() {
+        let local = Ipv4Addr::new(10, 77, 0, 2);
+        let remote = Ipv4Addr::new(1, 1, 1, 1);
+        let mut packet = make_udp_packet(local, remote, 53001, 53, b"query");
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[10] = 0;
+        packet[11] = 0;
+        let mut sum = 0u32;
+        for word in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        assert!(parse_unfragmented_udp(&packet).is_some());
+    }
+
+    #[test]
     fn rejects_truncated_fragmented_and_inconsistent_udp_packets() {
         let local = Ipv4Addr::new(10, 77, 0, 2);
         let remote = Ipv4Addr::new(1, 1, 1, 1);
@@ -505,11 +860,109 @@ mod udp_egress_packet_tests {
 
         let mut fragmented = valid.clone();
         fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        fragmented[10] = 0;
+        fragmented[11] = 0;
+        let mut fragment_sum = 0u32;
+        for word in fragmented[..20].chunks_exact(2) {
+            fragment_sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (fragment_sum >> 16) != 0 {
+            fragment_sum = (fragment_sum & 0xffff) + (fragment_sum >> 16);
+        }
+        fragmented[10..12].copy_from_slice(&(!(fragment_sum as u16)).to_be_bytes());
         assert!(parse_unfragmented_udp(&fragmented).is_none());
 
         let mut wrong_udp_length = valid;
         wrong_udp_length[24..26].copy_from_slice(&7u16.to_be_bytes());
         assert!(parse_unfragmented_udp(&wrong_udp_length).is_none());
+    }
+
+    #[test]
+    fn dns_question_parser_rejects_names_longer_than_protocol_limit() {
+        let mut message = vec![0u8; 12];
+        message[4..6].copy_from_slice(&1u16.to_be_bytes());
+        // Four 63-byte labels exceed the DNS 255-byte expanded-name limit.
+        for _ in 0..4 {
+            message.push(63);
+            message.extend(std::iter::repeat_n(b'a', 63));
+        }
+        message.push(0);
+        message.extend_from_slice(&[0, 1, 0, 1]);
+        assert!(dns_question_end(&message).is_none());
+    }
+
+    #[test]
+    fn dns_question_parser_rejects_compression_pointer_loops() {
+        let mut message = vec![0u8; 12];
+        message[4..6].copy_from_slice(&1u16.to_be_bytes());
+        message.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1]);
+        assert!(dns_question_end(&message).is_none());
+    }
+
+    #[test]
+    fn oversized_dns_response_keeps_complete_question_and_drops_partial_records() {
+        let question = [7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1];
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        query[2] = 0x01; // standard query, QR=0
+        query[4..6].copy_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&question);
+
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 100];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x81; // standard response, QR=1
+        response[3] = 0x80;
+        response[4..6].copy_from_slice(&1u16.to_be_bytes());
+        response[6..8].copy_from_slice(&5u16.to_be_bytes());
+        response[8..10].copy_from_slice(&2u16.to_be_bytes());
+        response[10..12].copy_from_slice(&3u16.to_be_bytes());
+        response[12..12 + question.len()].copy_from_slice(&question);
+
+        let bounded = bound_udp_response(&query, &response, 53).unwrap();
+        assert_eq!(bounded.len(), 12 + question.len());
+        assert_ne!(bounded[2] & 0x02, 0, "DNS TC flag must request TCP retry");
+        assert_eq!(&bounded[..2], &[0x12, 0x34]);
+        assert_eq!(&bounded[12..], &question);
+        assert_eq!(&bounded[4..6], &1u16.to_be_bytes());
+        assert_eq!(&bounded[6..12], &[0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn oversized_dns_response_rejects_a_different_question() {
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        query[2] = 0x01;
+        query[4..6].copy_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1]);
+
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x81;
+        response[4..6].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[1, b'b', 0, 0, 1, 0, 1]);
+        assert!(bound_udp_response(&query, &response, 53).is_none());
+    }
+
+    #[test]
+    fn oversized_non_dns_or_unmatched_dns_responses_are_dropped() {
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x80;
+
+        assert!(bound_udp_response(&query, &response, 123).is_none());
+        assert!(bound_udp_response(&query, &response, 53).is_some());
+
+        response[1] ^= 1;
+        assert!(bound_udp_response(&query, &response, 53).is_none());
+        response[1] ^= 1;
+        response[2] = 0;
+        assert!(bound_udp_response(&query, &response, 53).is_none());
+
+        response[2] = 0x89; // response with a different DNS opcode
+        query[2] = 0x01; // standard QUERY opcode
+        assert!(bound_udp_response(&query, &response, 53).is_none());
     }
 
     #[test]
@@ -559,6 +1012,65 @@ mod tests {
         let private = StaticSecret::from([seed; 32]);
         let public = PublicKey::from(&private);
         (STANDARD.encode(private.to_bytes()), STANDARD.encode(public.as_bytes()))
+    }
+
+    async fn submit_peer_add(
+        sender: &tokio::sync::mpsc::Sender<PeerAddCommand>,
+        public_key: String,
+        assigned_address: String,
+    ) -> Result<(), String> {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        sender.send(PeerAddCommand {
+            public_key,
+            assigned_address,
+            reply: reply_tx,
+        }).await.map_err(|_| "listener command channel closed".to_string())?;
+        tokio::task::spawn_blocking(move || reply_rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .map_err(|_| "peer command response task failed".to_string())?
+            .map_err(|_| "peer command response timed out".to_string())?
+    }
+
+    #[tokio::test]
+    async fn live_peer_add_command_acknowledges_only_registry_results_and_retries_exact_pairs() {
+        let (gateway_private, _) = keypair(101);
+        let (_, peer_a) = keypair(102);
+        let (_, peer_b) = keypair(103);
+        let registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (revoke_tx, revoke_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (add_tx, add_rx) = tokio::sync::mpsc::channel(16);
+        let status = Arc::new(AtomicU8::new(0));
+        let listener = tokio::spawn(run_udp_listener_inner(
+            socket,
+            registry,
+            shutdown_rx,
+            None,
+            Arc::clone(&status),
+            None,
+            revoke_rx,
+            add_rx,
+        ));
+
+        timeout(Duration::from_secs(2), async {
+            while status.load(Ordering::Acquire) != 2 {
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("listener must become ready before accepting peer commands");
+
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        // JNI may time out after the listener has applied the operation.
+        // An exact retry must therefore be idempotent.
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.2".into()).await.is_ok());
+        assert!(submit_peer_add(&add_tx, peer_a.clone(), "10.77.0.3".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b.clone(), "10.77.0.2".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, "not-a-wireguard-key".into(), "10.77.0.4".into()).await.is_err());
+        assert!(submit_peer_add(&add_tx, peer_b, "10.77.0.255".into()).await.is_err());
+
+        drop(revoke_tx);
+        shutdown_tx.send(()).unwrap();
+        assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
     }
 
     #[tokio::test]
@@ -842,6 +1354,45 @@ mod tests {
         assert!(timeout(Duration::from_secs(3), listener).await.unwrap().unwrap().is_ok());
     }
 
+    #[test]
+    fn listener_status_returns_to_stopped_when_owner_exits() {
+        let status = Arc::new(AtomicU8::new(2));
+        {
+            let _guard = ListenerStatusGuard(Arc::clone(&status));
+            assert_eq!(status.load(Ordering::Acquire), 2);
+        }
+        assert_eq!(status.load(Ordering::Acquire), 3);
+    }
+
+
+    #[tokio::test]
+    async fn listener_runner_is_aborted_when_its_owner_exits() {
+        struct DropSignal(Option<oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(sender) = self.0.take() {
+                    let _ = sender.send(());
+                }
+            }
+        }
+
+        let (started_tx, started_rx) = oneshot::channel();
+        let (dropped_tx, dropped_rx) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _signal = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        let guard = AbortOnDrop(task);
+        started_rx.await.expect("runner task must start before its owner exits");
+        drop(guard);
+
+        timeout(Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("listener-owned runner must be cancelled when the listener exits")
+            .expect("runner drop signal must be delivered");
+    }
+
     #[tokio::test]
     async fn listener_rejects_port_conflicts() {
         let gateway_private = "CwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCwsLCws=";
@@ -851,5 +1402,82 @@ mod tests {
         let (_shutdown_tx, shutdown_rx) = oneshot::channel();
         let result = run_udp_listener(address, registry, shutdown_rx, None, Arc::new(AtomicU8::new(1))).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    }
+}
+
+#[cfg(test)]
+mod tcp_broker_bridge_integration_tests {
+    use super::*;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn broker_handoff_and_tcp_bridge_complete_one_real_bidirectional_flow() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_server = tokio::spawn(async move {
+            let (mut server, _) = upstream_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"onewifi-integrated-request");
+            server.write_all(b"onewifi-integrated-response").await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(gateway_address).await.unwrap();
+        let (gateway_client, _) = gateway_listener.accept().await.unwrap();
+
+        let broker = Arc::new(UdpEgressBroker::new(61));
+        let waiting = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "authenticated-integration-peer".into(),
+                    6101,
+                    upstream_address,
+                    61,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP bridge should request its upstream socket");
+        assert_eq!(request.protocol, crate::udp_egress_broker::EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "authenticated-integration-peer");
+        assert_eq!(request.destination, upstream_address);
+
+        // Simulate Android's Wi-Fi-bound socket creation and one-time FD transfer.
+        let android_socket = StdTcpStream::connect(upstream_address).unwrap();
+        android_socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 61, android_socket.into_raw_fd())
+            .expect("broker should accept the matching socket descriptor");
+
+        let descriptor = timeout(Duration::from_secs(2), waiting)
+            .await.expect("broker waiter timed out")
+            .unwrap().expect("broker should deliver the connected socket");
+        let upstream_std = unsafe { StdTcpStream::from_raw_fd(descriptor.into_raw_fd()) };
+        upstream_std.set_nonblocking(true).unwrap();
+        let upstream = TokioTcpStream::from_std(upstream_std).unwrap();
+
+        let bridge = tokio::spawn(crate::tcp_egress::bridge_tcp_streams(
+            gateway_client,
+            upstream,
+            crate::tcp_egress::TcpEgressLimits::default(),
+        ));
+
+        peer.write_all(b"onewifi-integrated-request").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"onewifi-integrated-response");
+
+        let report = bridge.await.unwrap().expect("integrated TCP bridge should complete");
+        assert_eq!(report.client_to_upstream_bytes, 26);
+        assert_eq!(report.upstream_to_client_bytes, 27);
+        upstream_server.await.unwrap();
+        assert_eq!(broker.pending_count(), 0);
     }
 }

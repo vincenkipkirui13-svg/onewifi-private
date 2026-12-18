@@ -1,6 +1,6 @@
 package com.onewifi.privateapp
 
-import android.util.Base64
+import java.util.Base64
 import java.net.Inet4Address
 import java.net.InetAddress
 
@@ -12,7 +12,7 @@ import java.net.InetAddress
  */
 internal object GatewayConfigBuilder {
     private const val DEFAULT_LISTEN_PORT = 51820
-    private const val MAX_PROTOTYPE_PEERS = 3
+    const val MAX_GATEWAY_PEERS = 16
 
     fun build(
         gatewayPrivateKey: String,
@@ -21,8 +21,8 @@ internal object GatewayConfigBuilder {
         udpChallenge: UdpChallenge? = null
     ): String {
         requireValidKey(gatewayPrivateKey, "Gateway private key")
-        require(peers.isNotEmpty() && peers.size <= MAX_PROTOTYPE_PEERS) {
-            "The experimental gateway supports one to three approved peers."
+        require(peers.isNotEmpty() && peers.size <= MAX_GATEWAY_PEERS) {
+            "The gateway supports one to sixteen approved peers."
         }
         require(listenPort in 1024..65535) { "Gateway UDP port is invalid." }
         peers.forEach { peer ->
@@ -78,20 +78,20 @@ internal object GatewayConfigBuilder {
             "$label is malformed."
         }
         val decoded = try {
-            Base64.decode(value, Base64.NO_WRAP)
+            Base64.getDecoder().decode(value)
         } catch (_: IllegalArgumentException) {
             throw IllegalArgumentException("$label is malformed.")
         }
         require(decoded.size == 32 && decoded.any { it.toInt() != 0 }) {
             "$label is not a valid WireGuard key."
         }
-        require(Base64.encodeToString(decoded, Base64.NO_WRAP) == value) {
+        require(Base64.getEncoder().encodeToString(decoded) == value) {
             "$label is not canonical Base64."
         }
     }
 
     private fun requireValidAssignment(value: String) {
-        val match = Regex("^10\\.77\\.0\\.(\\d{1,3})/32$").matchEntire(value)
+        val match = Regex("^10\\.77\\.0\\.(0|[1-9][0-9]{0,2})/32$").matchEntire(value)
             ?: throw IllegalArgumentException("Peer tunnel address is outside the reserved ONEWIFI range.")
         val host = match.groupValues[1].toIntOrNull()
             ?: throw IllegalArgumentException("Peer tunnel address is invalid.")

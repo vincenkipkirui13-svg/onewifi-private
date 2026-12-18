@@ -46,6 +46,20 @@ fn establish_peer(
     remote
 }
 
+fn set_ipv4_header_checksum(packet: &mut [u8]) {
+    assert!(packet.len() >= 20);
+    packet[10] = 0;
+    packet[11] = 0;
+    let mut sum = 0u32;
+    for word in packet[..20].chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+}
+
 fn send_raw_inner(
     remote: &mut Tunn,
     registry: &mut MultiPeerSessionRegistry,
@@ -66,13 +80,17 @@ fn send_inner(
     source: SocketAddr,
     claimed_source: [u8; 4],
 ) -> GatewayPacketResult {
-    let mut inner = vec![0u8; 20];
+    let mut inner = vec![0u8; 28];
     inner[0] = 0x45;
-    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
     inner[8] = 64;
-    inner[9] = 1;
+    inner[9] = 17; // UDP is an explicitly supported egress protocol.
     inner[12..16].copy_from_slice(&claimed_source);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    inner[22..24].copy_from_slice(&53u16.to_be_bytes());
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
+    set_ipv4_header_checksum(&mut inner);
     send_raw_inner(remote, registry, source, &inner)
 }
 
@@ -187,13 +205,16 @@ fn removed_peer_cannot_reuse_stale_receiver_index_or_endpoint() {
     assert_eq!(registry.peer_endpoint(&peer_public), Some(endpoint));
 
     // Keep a valid encrypted datagram from the old session for replay testing.
-    let mut inner = vec![0u8; 20];
+    let mut inner = vec![0u8; 28];
     inner[0] = 0x45;
-    inner[2..4].copy_from_slice(&20u16.to_be_bytes());
+    inner[2..4].copy_from_slice(&28u16.to_be_bytes());
     inner[8] = 64;
-    inner[9] = 1;
+    inner[9] = 17;
     inner[12..16].copy_from_slice(&[10, 77, 0, 2]);
     inner[16..20].copy_from_slice(&[1, 1, 1, 1]);
+    inner[20..22].copy_from_slice(&40000u16.to_be_bytes());
+    inner[22..24].copy_from_slice(&53u16.to_be_bytes());
+    inner[24..26].copy_from_slice(&8u16.to_be_bytes());
     let mut encrypted_buffer = [0u8; 256];
     let stale_datagram = match remote.encapsulate(&inner, &mut encrypted_buffer) {
         TunnResult::WriteToNetwork(packet) => packet.to_vec(),
@@ -235,6 +256,7 @@ fn udp_inner(source: [u8; 4], source_port: u16) -> Vec<u8> {
     packet[20..22].copy_from_slice(&source_port.to_be_bytes());
     packet[22..24].copy_from_slice(&53u16.to_be_bytes());
     packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+    set_ipv4_header_checksum(&mut packet);
     packet
 }
 
@@ -365,4 +387,302 @@ async fn authenticated_wireguard_udp_flow_round_trips_through_userspace_stack() 
         registry.encapsulate_return_packet(&returned_ip_packet).is_err(),
         "a revoked peer must not receive a late return packet"
     );
+}
+
+
+/// Joins the authenticated WireGuard ingress, production UDP socket broker,
+/// real local UDP exchange, reverse-flow ownership, and encrypted peer reply.
+/// The loopback server is deterministic and does not claim internet/NAT reachability.
+#[tokio::test]
+async fn authenticated_wireguard_udp_egress_returns_real_socket_reply_to_the_same_peer() {
+    use crate::udp_egress_broker::UdpEgressBroker;
+    use crate::udp_listener::perform_udp_egress;
+    use etherparse::PacketBuilder;
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+    use tokio::net::UdpSocket;
+    use tokio::time::{timeout, Duration};
+
+    let (gateway_private, gateway_public) = keypair(161);
+    let (remote_private, remote_public) = keypair(162);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+
+    let mut server = UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let server_address = server.local_addr().unwrap();
+    let endpoint = SocketAddr::from(([192, 0, 2, 81], 47001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, endpoint);
+
+    let peer_ip = std::net::Ipv4Addr::new(10, 77, 0, 2);
+    let payload = b"authenticated-onewifi-egress-request";
+    // Use a globally routable destination in the authenticated packet so the
+    // production egress policy remains enabled. The test broker receives a
+    // connected loopback fixture socket below; no public network is contacted.
+    let egress_destination = std::net::Ipv4Addr::new(192, 0, 1, 1);
+    let builder = PacketBuilder::ipv4(peer_ip.octets(), egress_destination.octets(), 64)
+        .udp(41000, server_address.port());
+    let mut outbound = Vec::with_capacity(builder.size(payload.len()));
+    builder.write(&mut outbound, payload).unwrap();
+
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &outbound);
+    let crate::multi_peer::GatewayPacketResult::DecapsulatedIpv4 {
+        peer_public_key, packet, destination,
+    } = accepted else {
+        panic!("WireGuard-authenticated UDP request was not admitted");
+    };
+    assert_eq!(peer_public_key, remote_public);
+    assert_eq!(destination, egress_destination);
+    assert_eq!(registry.flow_count(), 1);
+
+    let broker = Arc::new(UdpEgressBroker::new(42));
+    let egress = {
+        let broker = Arc::clone(&broker);
+        let peer = remote_public.clone();
+        tokio::spawn(async move {
+            perform_udp_egress(
+                broker,
+                peer,
+                7001,
+                egress_destination,
+                server_address.port(),
+                peer_ip,
+                41000,
+                payload.to_vec(),
+            ).await
+        })
+    };
+
+    let request = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(request) = broker.poll_request() {
+                break request;
+            }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("production egress broker did not publish the socket request");
+    assert_eq!(request.peer_public_key, remote_public);
+    assert_eq!(request.destination, SocketAddr::new(egress_destination.into(), server_address.port()));
+
+    // This is the same ownership handoff boundary used by the Android worker:
+    // a connected UDP descriptor is transferred to the native broker.
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
+    socket.connect(server_address).unwrap();
+    socket.set_nonblocking(true).unwrap();
+    broker.submit_socket_fd(request.request_id, 42, socket.into_raw_fd()).unwrap();
+
+    let mut received = [0u8; 256];
+    let (length, client) = timeout(Duration::from_secs(2), server.recv_from(&mut received))
+        .await.expect("local UDP server did not receive egress payload").unwrap();
+    assert_eq!(&received[..length], payload);
+    server.send_to(b"real-local-udp-response", client).await.unwrap();
+
+    let returned_packet = timeout(Duration::from_secs(3), egress)
+        .await.expect("production UDP egress did not return").unwrap()
+        .expect("production UDP egress rejected the socket response");
+    let (reply_endpoint, encrypted_reply) = registry
+        .encapsulate_return_packet(&returned_packet)
+        .expect("only the authenticated flow owner may receive the real socket response");
+    assert_eq!(reply_endpoint, endpoint);
+
+    let mut decrypted = vec![0u8; 65_535];
+    match remote.decapsulate(Some(endpoint.ip()), &encrypted_reply, &mut decrypted) {
+        TunnResult::WriteToTunnelV4(reply, _) => {
+            let headers = etherparse::PacketHeaders::from_ip_slice(reply).unwrap();
+            match headers.transport.unwrap() {
+                etherparse::TransportHeader::Udp(header) => {
+                    assert_eq!(header.source_port, server_address.port());
+                    assert_eq!(header.destination_port, 41000);
+                }
+                _ => panic!("expected UDP response"),
+            }
+            assert_eq!(&reply[28..], b"real-local-udp-response");
+        }
+        other => panic!("Expected encrypted response for the initiating peer, got {other:?}"),
+    }
+}
+
+
+/// Exercises the authenticated WireGuard TCP path through smoltcp, the native
+/// TCP socket broker, a real loopback TCP server, and encrypted return traffic.
+/// This is a deterministic local socket test, not proof of public internet access.
+#[tokio::test]
+async fn authenticated_wireguard_tcp_egress_bridges_real_socket_and_encrypts_reply() {
+    use crate::udp_egress_broker::{EgressProtocol, UdpEgressBroker};
+    use crate::udp_listener::perform_tcp_egress;
+    use etherparse::{PacketBuilder, PacketHeaders, TransportHeader};
+    use futures::{SinkExt, StreamExt};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use std::os::fd::IntoRawFd;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::{timeout, Duration};
+
+    let (gateway_private, gateway_public) = keypair(171);
+    let (remote_private, remote_public) = keypair(172);
+    let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
+    registry.add_peer(&remote_public, "10.77.0.2").unwrap();
+    let endpoint = SocketAddr::from(([192, 0, 2, 91], 48001));
+    let mut remote = establish_peer(&mut registry, &remote_private, &gateway_public, endpoint);
+
+    let (stack, runner, _udp, tcp_listener) = netstack_smoltcp::StackBuilder::default()
+        .stack_buffer_size(16)
+        .tcp_buffer_size(16)
+        .tcp_recv_buffer_size(4096)
+        .tcp_send_buffer_size(4096)
+        .enable_udp(false)
+        .enable_tcp(true)
+        .build().expect("build bounded TCP stack");
+    tokio::spawn(runner.expect("TCP runner"));
+    let (mut stack_sink, mut stack_stream) = stack.split();
+    let mut tcp_listener = tcp_listener.expect("TCP listener");
+
+    let peer_ip = Ipv4Addr::new(10, 77, 0, 2);
+    let server_ip = Ipv4Addr::new(1, 1, 1, 1);
+    let peer_port = 42001;
+    let server_port = 8081;
+    let peer_isn = 3000u32;
+
+    let make_tcp_packet = |sequence: u32, acknowledgment: Option<u32>, syn: bool,
+                           fin: bool, payload: &[u8]| {
+        let mut builder = PacketBuilder::ipv4(peer_ip.octets(), server_ip.octets(), 64)
+            .tcp(peer_port, server_port, sequence, 4096);
+        if syn { builder = builder.syn(); }
+        if let Some(ack) = acknowledgment { builder = builder.ack(ack); }
+        if fin { builder = builder.fin(); }
+        if !payload.is_empty() { builder = builder.psh(); }
+        let mut packet = Vec::with_capacity(builder.size(payload.len()));
+        builder.write(&mut packet, payload).expect("build peer TCP packet");
+        packet
+    };
+
+    let syn = make_tcp_packet(peer_isn, None, true, false, &[]);
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &syn);
+    let GatewayPacketResult::DecapsulatedIpv4 { packet, .. } = accepted else {
+        panic!("authenticated TCP SYN was not admitted");
+    };
+    stack_sink.send(packet).await.expect("inject authenticated SYN");
+
+    let syn_ack = timeout(Duration::from_secs(2), stack_stream.next())
+        .await.expect("TCP SYN-ACK timed out")
+        .expect("TCP stack output closed").expect("valid SYN-ACK");
+    let parsed = PacketHeaders::from_ip_slice(&syn_ack).unwrap();
+    let server_isn = match parsed.transport.unwrap() {
+        TransportHeader::Tcp(header) => {
+            assert!(header.syn && header.ack, "expected SYN-ACK");
+            header.sequence_number
+        }
+        _ => panic!("expected TCP SYN-ACK header"),
+    };
+    let (reply_endpoint, encrypted_syn_ack) = registry
+        .encapsulate_return_packet(&syn_ack)
+        .expect("SYN-ACK must return to the authenticated flow owner");
+    assert_eq!(reply_endpoint, endpoint);
+    let mut decrypted = vec![0u8; 65_535];
+    assert!(matches!(
+        remote.decapsulate(Some(endpoint.ip()), &encrypted_syn_ack, &mut decrypted),
+        TunnResult::WriteToTunnelV4(_, _)
+    ));
+
+    let ack = make_tcp_packet(peer_isn + 1, Some(server_isn + 1), false, false, &[]);
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &ack);
+    let GatewayPacketResult::DecapsulatedIpv4 { packet, .. } = accepted else {
+        panic!("authenticated TCP ACK was not admitted");
+    };
+    stack_sink.send(packet).await.expect("inject authenticated ACK");
+
+    let (client, local, logical_remote) = timeout(Duration::from_secs(2), tcp_listener.next())
+        .await.expect("TCP listener did not accept peer")
+        .expect("TCP listener stream ended");
+    assert_eq!(local, SocketAddr::new(IpAddr::V4(peer_ip), peer_port));
+    assert_eq!(logical_remote, SocketAddr::new(IpAddr::V4(server_ip), server_port));
+
+    let upstream_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let upstream_address = upstream_listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = upstream_listener.accept().await.unwrap();
+        let mut request = vec![0u8; b"onewifi-authenticated-tcp".len()];
+        stream.read_exact(&mut request).await.unwrap();
+        assert_eq!(&request, b"onewifi-authenticated-tcp");
+        stream.write_all(b"onewifi-tcp-response").await.unwrap();
+        stream.shutdown().await.unwrap();
+    });
+
+    let broker = Arc::new(UdpEgressBroker::new(42));
+    let bridge_task = {
+        let broker = Arc::clone(&broker);
+        let peer = remote_public.clone();
+        tokio::spawn(async move {
+            perform_tcp_egress(
+                broker, peer, 8001, upstream_address, client,
+            ).await
+        })
+    };
+
+    let request = timeout(Duration::from_secs(2), async {
+        loop {
+            if let Some(request) = broker.poll_request() { break request; }
+            tokio::task::yield_now().await;
+        }
+    }).await.expect("TCP egress request was not queued");
+    assert_eq!(request.protocol, EgressProtocol::Tcp);
+    assert_eq!(request.peer_public_key, remote_public);
+    assert_eq!(request.destination, upstream_address);
+
+    // Simulate the Android worker connecting on the selected physical network,
+    // then transfer the connected descriptor through the real native broker.
+    let upstream_socket = std::net::TcpStream::connect(upstream_address).unwrap();
+    upstream_socket.set_nonblocking(true).unwrap();
+    broker.submit_socket_fd(request.request_id, 42, upstream_socket.into_raw_fd()).unwrap();
+
+    let payload = b"onewifi-authenticated-tcp";
+    let data = make_tcp_packet(peer_isn + 1, Some(server_isn + 1), false, false, payload);
+    let accepted = send_raw_inner(&mut remote, &mut registry, endpoint, &data);
+    let GatewayPacketResult::DecapsulatedIpv4 { packet, .. } = accepted else {
+        panic!("authenticated TCP payload was not admitted");
+    };
+    stack_sink.send(packet).await.expect("inject authenticated TCP payload");
+
+    let returned_packet = timeout(Duration::from_secs(4), async {
+        loop {
+            let packet = stack_stream.next().await
+                .expect("TCP stack output stream closed")
+                .expect("valid TCP output packet");
+            let parsed = PacketHeaders::from_ip_slice(&packet).expect("parse TCP output");
+            if let Some(TransportHeader::Tcp(header)) = parsed.transport {
+                if header.source_port == server_port && header.destination_port == peer_port
+                    && matches!(parsed.payload, etherparse::PayloadSlice::Tcp(body)
+                        if body == b"onewifi-tcp-response")
+                {
+                    break packet;
+                }
+            }
+        }
+    }).await.expect("real TCP socket response did not reach the peer flow");
+
+    let (reply_endpoint, encrypted_reply) = registry
+        .encapsulate_return_packet(&returned_packet)
+        .expect("only the initiating peer may receive the TCP response");
+    assert_eq!(reply_endpoint, endpoint);
+    let mut decrypted_reply = vec![0u8; 65_535];
+    match remote.decapsulate(Some(endpoint.ip()), &encrypted_reply, &mut decrypted_reply) {
+        TunnResult::WriteToTunnelV4(reply, _) => {
+            let parsed = PacketHeaders::from_ip_slice(reply).expect("parse decrypted TCP reply");
+            match parsed.transport.unwrap() {
+                TransportHeader::Tcp(header) => {
+                    assert_eq!(header.source_port, server_port);
+                    assert_eq!(header.destination_port, peer_port);
+                }
+                _ => panic!("expected TCP response"),
+            }
+            assert!(matches!(
+                parsed.payload,
+                etherparse::PayloadSlice::Tcp(body) if body == b"onewifi-tcp-response"
+            ));
+        }
+        other => panic!("Expected encrypted TCP response for authenticated peer, got {other:?}"),
+    }
+
+    server_task.await.expect("local TCP server completed");
+    bridge_task.abort();
 }
