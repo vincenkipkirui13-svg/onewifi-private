@@ -1404,3 +1404,80 @@ mod tests {
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
     }
 }
+
+#[cfg(test)]
+mod tcp_broker_bridge_integration_tests {
+    use super::*;
+    use std::os::fd::{FromRawFd, IntoRawFd};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn broker_handoff_and_tcp_bridge_complete_one_real_bidirectional_flow() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+        let upstream_server = tokio::spawn(async move {
+            let (mut server, _) = upstream_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"onewifi-integrated-request");
+            server.write_all(b"onewifi-integrated-response").await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let mut peer = TcpStream::connect(gateway_address).await.unwrap();
+        let (gateway_client, _) = gateway_listener.accept().await.unwrap();
+
+        let broker = Arc::new(UdpEgressBroker::new(61));
+        let waiting = {
+            let broker = Arc::clone(&broker);
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "authenticated-integration-peer".into(),
+                    6101,
+                    upstream_address,
+                    61,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("TCP bridge should request its upstream socket");
+        assert_eq!(request.protocol, crate::udp_egress_broker::EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "authenticated-integration-peer");
+        assert_eq!(request.destination, upstream_address);
+
+        // Simulate Android's Wi-Fi-bound socket creation and one-time FD transfer.
+        let android_socket = StdTcpStream::connect(upstream_address).unwrap();
+        android_socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 61, android_socket.into_raw_fd())
+            .expect("broker should accept the matching socket descriptor");
+
+        let descriptor = timeout(Duration::from_secs(2), waiting)
+            .await.expect("broker waiter timed out")
+            .unwrap().expect("broker should deliver the connected socket");
+        let upstream_std = unsafe { StdTcpStream::from_raw_fd(descriptor.into_raw_fd()) };
+        upstream_std.set_nonblocking(true).unwrap();
+        let upstream = TokioTcpStream::from_std(upstream_std).unwrap();
+
+        let bridge = tokio::spawn(crate::tcp_egress::bridge_tcp_streams(
+            gateway_client,
+            upstream,
+            crate::tcp_egress::TcpEgressLimits::default(),
+        ));
+
+        peer.write_all(b"onewifi-integrated-request").await.unwrap();
+        peer.shutdown().await.unwrap();
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"onewifi-integrated-response");
+
+        let report = bridge.await.unwrap().expect("integrated TCP bridge should complete");
+        assert_eq!(report.client_to_upstream_bytes, 25);
+        assert_eq!(report.upstream_to_client_bytes, 26);
+        upstream_server.await.unwrap();
+        assert_eq!(broker.pending_count(), 0);
+    }
+}
