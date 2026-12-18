@@ -119,6 +119,56 @@ pub(crate) async fn perform_udp_egress(
 /// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
 /// responses can be safely signalled as truncated so clients retry over TCP;
 /// arbitrary UDP protocols are never silently truncated.
+/// Return the end of the complete DNS question section, validating every
+/// encoded name and its QTYPE/QCLASS. Compression pointers are accepted as
+/// two-byte terminators; malformed or incomplete questions are rejected.
+fn dns_question_end(message: &[u8]) -> Option<usize> {
+    if message.len() < 12 {
+        return None;
+    }
+    let question_count = u16::from_be_bytes([message[4], message[5]]);
+    let mut offset = 12usize;
+    for _ in 0..question_count {
+        let mut labels = 0usize;
+        loop {
+            let length = *message.get(offset)?;
+            if length == 0 {
+                offset = offset.checked_add(1)?;
+                break;
+            }
+            if length & 0xc0 == 0xc0 {
+                let pointer_low = *message.get(offset.checked_add(1)?)?;
+                let pointer = (usize::from(length & 0x3f) << 8) | usize::from(pointer_low);
+                if pointer >= offset || pointer < 12 {
+                    return None;
+                }
+                offset = offset.checked_add(2)?;
+                break;
+            }
+            if length & 0xc0 != 0 || length > 63 {
+                return None;
+            }
+            offset = offset.checked_add(1 + usize::from(length))?;
+            if offset > message.len() {
+                return None;
+            }
+            labels += 1;
+            if labels > 127 {
+                return None;
+            }
+        }
+        // Each question ends with a two-byte QTYPE and two-byte QCLASS.
+        offset = offset.checked_add(4)?;
+        if offset > message.len() {
+            return None;
+        }
+    }
+    Some(offset)
+}
+
+/// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
+/// responses are reduced to a valid header and complete question section, so
+/// the TC signal never leaves a partial resource record in the datagram.
 fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Option<Vec<u8>> {
     if response.len() <= MAX_UDP_PAYLOAD {
         return Some(response.to_vec());
@@ -127,20 +177,28 @@ fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Opti
     if remote_port != 53 || request.len() < 12 || response.len() < 12 {
         return None;
     }
-    // Match the transaction ID, require a query as input and a response as
-    // output. Otherwise a large unrelated datagram must not be rewritten.
+    // Match transaction ID and opcode, require query -> response, and retain
+    // only a response to the exact question section sent by this peer.
     if request[..2] != response[..2]
         || request[2] & 0x80 != 0
         || response[2] & 0x80 == 0
-        // Preserve the DNS opcode; an unrelated response must not be
-        // converted into a truncation signal for this query.
         || (request[2] & 0x78) != (response[2] & 0x78)
+        || request[4..6] != response[4..6]
     {
         return None;
     }
-    let mut truncated = response[..MAX_UDP_PAYLOAD].to_vec();
-    // DNS flags byte 2, bit 1 is TC (truncated response).
+    let request_question_end = dns_question_end(request)?;
+    let response_question_end = dns_question_end(response)?;
+    if request[..request_question_end] != response[..response_question_end]
+        || response_question_end > MAX_UDP_PAYLOAD
+    {
+        return None;
+    }
+    let mut truncated = response[..response_question_end].to_vec();
+    // DNS flags byte 2, bit 1 is TC (truncated response). Drop all answer,
+    // authority and additional records rather than cutting through an RR.
     truncated[2] |= 0x02;
+    truncated[6..12].fill(0);
     Some(truncated)
 }
 
