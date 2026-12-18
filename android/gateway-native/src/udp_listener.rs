@@ -129,7 +129,13 @@ fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Opti
     }
     // Match the transaction ID, require a query as input and a response as
     // output. Otherwise a large unrelated datagram must not be rewritten.
-    if request[..2] != response[..2] || request[2] & 0x80 != 0 || response[2] & 0x80 == 0 {
+    if request[..2] != response[..2]
+        || request[2] & 0x80 != 0
+        || response[2] & 0x80 == 0
+        // Preserve the DNS opcode; an unrelated response must not be
+        // converted into a truncation signal for this query.
+        || (request[2] & 0x78) != (response[2] & 0x78)
+    {
         return None;
     }
     let mut truncated = response[..MAX_UDP_PAYLOAD].to_vec();
@@ -783,6 +789,10 @@ mod udp_egress_packet_tests {
         assert!(bound_udp_response(&query, &response, 53).is_none());
         response[1] ^= 1;
         response[2] = 0;
+        assert!(bound_udp_response(&query, &response, 53).is_none());
+
+        response[2] = 0x89; // response with a different DNS opcode
+        query[2] = 0x01; // standard QUERY opcode
         assert!(bound_udp_response(&query, &response, 53).is_none());
     }
 
