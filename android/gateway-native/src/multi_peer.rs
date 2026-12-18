@@ -439,13 +439,16 @@ mod tests {
         assert_eq!(registry.peer_endpoint(&remote_public), None);
         let mut remote_output = [0u8; 256];
         for packet in packets { let _ = remote.decapsulate(Some(source.ip()), &packet, &mut remote_output); }
-        let mut inner_packet = vec![0u8; 20];
+        let mut inner_packet = vec![0u8; 28];
         inner_packet[0] = 0x45;
-        inner_packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        inner_packet[2..4].copy_from_slice(&28u16.to_be_bytes());
         inner_packet[8] = 64;
-        inner_packet[9] = 1;
+        inner_packet[9] = 17; // UDP is supported by the gateway egress policy.
         inner_packet[12..16].copy_from_slice(&[10, 77, 0, 2]);
         inner_packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        inner_packet[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        inner_packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        inner_packet[24..26].copy_from_slice(&8u16.to_be_bytes());
         let mut encrypted_buffer = [0u8; 256];
         let encrypted = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
