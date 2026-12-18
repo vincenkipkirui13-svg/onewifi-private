@@ -817,19 +817,47 @@ mod udp_egress_packet_tests {
     }
 
     #[test]
-    fn oversized_dns_response_is_marked_truncated_for_tcp_fallback() {
+    fn oversized_dns_response_keeps_complete_question_and_drops_partial_records() {
+        let question = [7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 3, b'c', b'o', b'm', 0, 0, 1, 0, 1];
         let mut query = vec![0u8; 12];
         query[0..2].copy_from_slice(&[0x12, 0x34]);
         query[2] = 0x01; // standard query, QR=0
+        query[4..6].copy_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&question);
+
         let mut response = vec![0u8; MAX_UDP_PAYLOAD + 100];
         response[0..2].copy_from_slice(&[0x12, 0x34]);
         response[2] = 0x81; // standard response, QR=1
         response[3] = 0x80;
+        response[4..6].copy_from_slice(&1u16.to_be_bytes());
+        response[6..8].copy_from_slice(&5u16.to_be_bytes());
+        response[8..10].copy_from_slice(&2u16.to_be_bytes());
+        response[10..12].copy_from_slice(&3u16.to_be_bytes());
+        response[12..12 + question.len()].copy_from_slice(&question);
 
         let bounded = bound_udp_response(&query, &response, 53).unwrap();
-        assert_eq!(bounded.len(), MAX_UDP_PAYLOAD);
+        assert_eq!(bounded.len(), 12 + question.len());
         assert_ne!(bounded[2] & 0x02, 0, "DNS TC flag must request TCP retry");
         assert_eq!(&bounded[..2], &[0x12, 0x34]);
+        assert_eq!(&bounded[12..], &question);
+        assert_eq!(&bounded[4..6], &1u16.to_be_bytes());
+        assert_eq!(&bounded[6..12], &[0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn oversized_dns_response_rejects_a_different_question() {
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        query[2] = 0x01;
+        query[4..6].copy_from_slice(&1u16.to_be_bytes());
+        query.extend_from_slice(&[1, b'a', 0, 0, 1, 0, 1]);
+
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x81;
+        response[4..6].copy_from_slice(&1u16.to_be_bytes());
+        response.extend_from_slice(&[1, b'b', 0, 0, 1, 0, 1]);
+        assert!(bound_udp_response(&query, &response, 53).is_none());
     }
 
     #[test]
