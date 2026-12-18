@@ -260,3 +260,51 @@ mod tests {
         drop((client, upstream));
     }
 }
+
+#[cfg(test)]
+mod real_tcp_socket_integration_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn bridges_a_real_tcp_client_and_upstream_server_bidirectionally() {
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+
+        let upstream_server = tokio::spawn(async move {
+            let (mut server, _) = upstream_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"onewifi-real-tcp-request");
+            server.write_all(b"onewifi-real-tcp-response").await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let mut peer = TcpStream::connect(gateway_address).await.unwrap();
+        let (gateway_side, _) = gateway_listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(upstream_address).await.unwrap();
+
+        let bridge = tokio::spawn(async move {
+            bridge_tcp_streams(
+                gateway_side,
+                upstream,
+                TcpEgressLimits::default(),
+            ).await
+        });
+
+        peer.write_all(b"onewifi-real-tcp-request").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"onewifi-real-tcp-response");
+
+        let report = bridge.await.unwrap().expect("real TCP bridge should complete");
+        assert_eq!(report.client_to_upstream_bytes, 24);
+        assert_eq!(report.upstream_to_client_bytes, 25);
+        upstream_server.await.unwrap();
+    }
+}
