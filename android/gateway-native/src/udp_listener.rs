@@ -687,8 +687,9 @@ mod udp_egress_exchange_tests {
 
     #[tokio::test]
     async fn broker_socket_performs_udp_exchange_and_builds_return_packet() {
-        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:53").await.unwrap();
         let server_address = server.local_addr().unwrap();
+        assert_eq!(server_address.port(), 53, "DNS truncation is only valid for UDP/53.");
         let server_task = tokio::spawn(async move {
             let mut buffer = [0u8; 128];
             let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
@@ -734,7 +735,7 @@ mod udp_egress_exchange_tests {
         let server_address = server.local_addr().unwrap();
 
         // One complete A/IN question for www.example.com.
-        let mut query = vec![
+        let query = vec![
             0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
             0x00, 0x00, 0x00, 0x00,
             0x03, b'w', b'w', b'w', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
