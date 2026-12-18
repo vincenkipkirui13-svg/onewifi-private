@@ -106,12 +106,36 @@ pub(crate) async fn perform_udp_egress(
         Ok::<usize, io::Error>(length)
     };
     let response_len = timeout(Duration::from_secs(5), exchange).await.ok()?.ok()?;
-    if response_len > MAX_UDP_PAYLOAD {
+    let bounded_response = bound_udp_response(
+        &payload,
+        &response_payload[..response_len],
+        remote_port,
+    )?;
+    build_udp_reply(
+        remote, local, remote_port, local_port, &bounded_response,
+    )
+}
+
+/// Keep UDP replies within the supported IPv4 MTU budget. Oversized DNS
+/// responses can be safely signalled as truncated so clients retry over TCP;
+/// arbitrary UDP protocols are never silently truncated.
+fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Option<Vec<u8>> {
+    if response.len() <= MAX_UDP_PAYLOAD {
+        return Some(response.to_vec());
+    }
+    // Only DNS over UDP/53 has a defined truncation signal and TCP fallback.
+    if remote_port != 53 || request.len() < 12 || response.len() < 12 {
         return None;
     }
-    build_udp_reply(
-        remote, local, remote_port, local_port, &response_payload[..response_len],
-    )
+    // Match the transaction ID, require a query as input and a response as
+    // output. Otherwise a large unrelated datagram must not be rewritten.
+    if request[..2] != response[..2] || request[2] & 0x80 != 0 || response[2] & 0x80 == 0 {
+        return None;
+    }
+    let mut truncated = response[..MAX_UDP_PAYLOAD].to_vec();
+    // DNS flags byte 2, bit 1 is TC (truncated response).
+    truncated[2] |= 0x02;
+    Some(truncated)
 }
 
 
@@ -726,6 +750,40 @@ mod udp_egress_packet_tests {
         let mut wrong_udp_length = valid;
         wrong_udp_length[24..26].copy_from_slice(&7u16.to_be_bytes());
         assert!(parse_unfragmented_udp(&wrong_udp_length).is_none());
+    }
+
+    #[test]
+    fn oversized_dns_response_is_marked_truncated_for_tcp_fallback() {
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        query[2] = 0x01; // standard query, QR=0
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 100];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x81; // standard response, QR=1
+        response[3] = 0x80;
+
+        let bounded = bound_udp_response(&query, &response, 53).unwrap();
+        assert_eq!(bounded.len(), MAX_UDP_PAYLOAD);
+        assert_ne!(bounded[2] & 0x02, 0, "DNS TC flag must request TCP retry");
+        assert_eq!(&bounded[..2], &[0x12, 0x34]);
+    }
+
+    #[test]
+    fn oversized_non_dns_or_unmatched_dns_responses_are_dropped() {
+        let mut query = vec![0u8; 12];
+        query[0..2].copy_from_slice(&[0x12, 0x34]);
+        let mut response = vec![0u8; MAX_UDP_PAYLOAD + 1];
+        response[0..2].copy_from_slice(&[0x12, 0x34]);
+        response[2] = 0x80;
+
+        assert!(bound_udp_response(&query, &response, 123).is_none());
+        assert!(bound_udp_response(&query, &response, 53).is_some());
+
+        response[1] ^= 1;
+        assert!(bound_udp_response(&query, &response, 53).is_none());
+        response[1] ^= 1;
+        response[2] = 0;
+        assert!(bound_udp_response(&query, &response, 53).is_none());
     }
 
     #[test]
