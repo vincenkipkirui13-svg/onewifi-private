@@ -189,7 +189,7 @@ fn bound_udp_response(request: &[u8], response: &[u8], remote_port: u16) -> Opti
     }
     let request_question_end = dns_question_end(request)?;
     let response_question_end = dns_question_end(response)?;
-    if request[..request_question_end] != response[..response_question_end]
+    if request[12..request_question_end] != response[12..response_question_end]
         || response_question_end > MAX_UDP_PAYLOAD
     {
         return None;
