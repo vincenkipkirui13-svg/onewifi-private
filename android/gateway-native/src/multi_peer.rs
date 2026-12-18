@@ -449,6 +449,15 @@ mod tests {
         inner_packet[20..22].copy_from_slice(&40000u16.to_be_bytes());
         inner_packet[22..24].copy_from_slice(&53u16.to_be_bytes());
         inner_packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        // The flow-policy admission gate validates the IPv4 header checksum.
+        let mut checksum_sum = 0u32;
+        for word in inner_packet[..20].chunks_exact(2) {
+            checksum_sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (checksum_sum >> 16) != 0 {
+            checksum_sum = (checksum_sum & 0xffff) + (checksum_sum >> 16);
+        }
+        inner_packet[10..12].copy_from_slice(&(!(checksum_sum as u16)).to_be_bytes());
         let mut encrypted_buffer = [0u8; 256];
         let encrypted = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
