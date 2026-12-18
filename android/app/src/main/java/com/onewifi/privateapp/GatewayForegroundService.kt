@@ -220,7 +220,14 @@ internal class GatewayForegroundService : Service() {
     private fun startEgressSocketWorker(handle: Long, networkGeneration: AtomicLong): Job =
         serviceScope.launch(Dispatchers.IO) {
             val factory = HomeGatewayEgressSocketFactory(this@GatewayForegroundService)
+            val socketJobs = mutableSetOf<Job>()
             while (isActive && !stopping.get()) {
+                socketJobs.removeAll { it.isCompleted }
+                if (socketJobs.size >= MAX_CONCURRENT_EGRESS_SOCKET_CREATIONS) {
+                    delay(EGRESS_POLL_INTERVAL_MS)
+                    continue
+                }
+
                 val encoded = try {
                     NativeGatewayBridge.nextEgressRequest(handle)
                 } catch (error: Exception) {
@@ -232,45 +239,50 @@ internal class GatewayForegroundService : Service() {
                     continue
                 }
 
-                var detachedFd = -1
-                var transferred = false
-                var protocol = "unknown"
-                try {
-                    val request = JSONObject(encoded)
-                    val validated = GatewayEgressRequest(
-                        protocol = request.getString("protocol"),
-                        requestId = request.getLong("requestId"),
-                        networkGeneration = request.getLong("networkGeneration"),
-                        destinationIp = request.getString("destinationIp"),
-                        destinationPort = request.getInt("destinationPort"),
-                        deadlineUnixMs = request.getLong("deadlineUnixMs")
-                    )
-                    protocol = validated.protocol
-                    val destination = validated.validate(
-                        expectedNetworkGeneration = networkGeneration.get(),
-                        nowUnixMs = System.currentTimeMillis()
-                    )
-                    val bound = if (protocol == "tcp") {
-                        factory.createTcpSocket(destination, validated.destinationPort)
-                    } else {
-                        factory.createUdpSocket(destination, validated.destinationPort)
-                    }
-                    detachedFd = bound.fileDescriptor
-                    check(validated.networkGeneration == networkGeneration.get()) {
-                        "Home Wi-Fi changed while the egress socket was being created."
-                    }
-                    NativeGatewayBridge.submitEgressSocket(
-                        handle, validated.requestId, validated.networkGeneration, detachedFd
-                    )
-                    transferred = true
-                } catch (error: Exception) {
-                    android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
-                } finally {
-                    if (detachedFd >= 0 && !transferred) {
-                        try {
-                            ParcelFileDescriptor.adoptFd(detachedFd).close()
-                        } catch (closeError: Exception) {
-                            android.util.Log.w(TAG, "Could not close rejected egress descriptor.", closeError)
+                // Socket creation runs independently: one slow TCP connect must
+                // not block other family peers' already-queued UDP/TCP requests.
+                // The native broker caps total pending requests at the same 16.
+                socketJobs += launch(Dispatchers.IO) {
+                    var detachedFd = -1
+                    var transferred = false
+                    var protocol = "unknown"
+                    try {
+                        val request = JSONObject(encoded)
+                        val validated = GatewayEgressRequest(
+                            protocol = request.getString("protocol"),
+                            requestId = request.getLong("requestId"),
+                            networkGeneration = request.getLong("networkGeneration"),
+                            destinationIp = request.getString("destinationIp"),
+                            destinationPort = request.getInt("destinationPort"),
+                            deadlineUnixMs = request.getLong("deadlineUnixMs")
+                        )
+                        protocol = validated.protocol
+                        val destination = validated.validate(
+                            expectedNetworkGeneration = networkGeneration.get(),
+                            nowUnixMs = System.currentTimeMillis()
+                        )
+                        val bound = if (protocol == "tcp") {
+                            factory.createTcpSocket(destination, validated.destinationPort)
+                        } else {
+                            factory.createUdpSocket(destination, validated.destinationPort)
+                        }
+                        detachedFd = bound.fileDescriptor
+                        check(validated.networkGeneration == networkGeneration.get()) {
+                            "Home Wi-Fi changed while the egress socket was being created."
+                        }
+                        NativeGatewayBridge.submitEgressSocket(
+                            handle, validated.requestId, validated.networkGeneration, detachedFd
+                        )
+                        transferred = true
+                    } catch (error: Exception) {
+                        android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
+                    } finally {
+                        if (detachedFd >= 0 && !transferred) {
+                            try {
+                                ParcelFileDescriptor.adoptFd(detachedFd).close()
+                            } catch (closeError: Exception) {
+                                android.util.Log.w(TAG, "Could not close rejected egress descriptor.", closeError)
+                            }
                         }
                     }
                 }
