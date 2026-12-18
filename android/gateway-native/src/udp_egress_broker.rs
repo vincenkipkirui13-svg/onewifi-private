@@ -626,7 +626,7 @@ mod tests {
         let server_address = server.local_addr().unwrap();
         let server_task = std::thread::spawn(move || {
             let (mut connection, _) = server.accept().unwrap();
-            let mut request = [0u8; 18];
+            let mut request = [0u8; 19];
             connection.read_exact(&mut request).unwrap();
             assert_eq!(&request, b"onewifi-tcp-request");
             connection.write_all(b"onewifi-tcp-response").unwrap();
