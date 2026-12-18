@@ -616,4 +616,68 @@ mod tests {
         assert!(valid_waiter.await.unwrap().is_err());
     }
 
+
+    #[tokio::test]
+    async fn tcp_broker_handoff_carries_a_real_bidirectional_tcp_exchange() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_address = server.local_addr().unwrap();
+        let server_task = std::thread::spawn(move || {
+            let (mut connection, _) = server.accept().unwrap();
+            let mut request = [0u8; 18];
+            connection.read_exact(&mut request).unwrap();
+            assert_eq!(&request, b"onewifi-tcp-request");
+            connection.write_all(b"onewifi-tcp-response").unwrap();
+        });
+
+        let broker = std::sync::Arc::new(UdpEgressBroker::new(51));
+        let waiting = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                broker.request_tcp_socket(
+                    "authenticated-tcp-peer".into(),
+                    5101,
+                    server_address,
+                    51,
+                ).await
+            })
+        };
+
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native TCP flow should request a socket");
+        assert_eq!(request.protocol, EgressProtocol::Tcp);
+        assert_eq!(request.peer_public_key, "authenticated-tcp-peer");
+        assert_eq!(request.destination, server_address);
+
+        // Simulate Android creating a TCP socket on the selected network and
+        // transferring its duplicated descriptor through the JNI broker.
+        let android_socket = TcpStream::connect(server_address).unwrap();
+        android_socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(
+            request.request_id,
+            51,
+            android_socket.into_raw_fd(),
+        ).expect("current TCP socket descriptor should transfer to the native waiter");
+
+        let descriptor = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await.expect("native TCP socket request timed out")
+            .unwrap().expect("broker should return the accepted descriptor");
+        let std_stream = unsafe { TcpStream::from_raw_fd(descriptor.into_raw_fd()) };
+        std_stream.set_nonblocking(true).unwrap();
+        let mut upstream = tokio::net::TcpStream::from_std(std_stream).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            upstream.write_all(b"onewifi-tcp-request").await.unwrap();
+            let mut response = [0u8; 20];
+            upstream.read_exact(&mut response).await.unwrap();
+            assert_eq!(&response, b"onewifi-tcp-response");
+        }).await.expect("bidirectional TCP exchange should complete");
+
+        server_task.join().unwrap();
+        assert_eq!(broker.pending_count(), 0);
+    }
+
 }
