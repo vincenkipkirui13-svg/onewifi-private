@@ -727,6 +727,62 @@ mod udp_egress_exchange_tests {
         assert_eq!(payload, b"onewifi-udp-test");
         server_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn oversized_dns_reply_is_returned_as_valid_truncated_response() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_address = server.local_addr().unwrap();
+
+        // One complete A/IN question for www.example.com.
+        let mut query = vec![
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
+            0x03, b'w', b'w', b'w', 0x07, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+            0x03, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+        ];
+        let question_end = dns_question_end(&query).expect("query question must parse");
+        let mut oversized_response = query.clone();
+        oversized_response[2] = 0x81;
+        oversized_response[3] = 0x80;
+        oversized_response[6..8].copy_from_slice(&1u16.to_be_bytes());
+        oversized_response.extend(std::iter::repeat(0xa5).take(MAX_UDP_PAYLOAD));
+
+        let server_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 2048];
+            let (length, peer) = server.recv_from(&mut buffer).await.unwrap();
+            server.send_to(&oversized_response, peer).await.unwrap();
+            length
+        });
+
+        let broker = Arc::new(UdpEgressBroker::new(1));
+        let egress_task = tokio::spawn(perform_udp_egress(
+            Arc::clone(&broker),
+            "authenticated-peer".to_string(),
+            78,
+            Ipv4Addr::LOCALHOST,
+            server_address.port(),
+            Ipv4Addr::new(10, 77, 0, 2),
+            53001,
+            query.clone(),
+        ));
+        tokio::task::yield_now().await;
+        let request = broker.poll_request().expect("native task must request an Android socket");
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.connect(server_address).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        broker.submit_socket_fd(request.request_id, 1, socket.into_raw_fd()).unwrap();
+
+        let packet = timeout(Duration::from_secs(3), egress_task)
+            .await.unwrap().unwrap()
+            .expect("oversized DNS response should produce a truncation packet");
+        let (_, _, _, _, payload) =
+            parse_unfragmented_udp(&packet).expect("truncated DNS reply packet must be valid");
+        assert_eq!(payload.len(), question_end);
+        assert_eq!(&payload[..2], &query[..2]);
+        assert_ne!(payload[2] & 0x02, 0, "DNS TC flag must be set");
+        assert_eq!(&payload[6..12], &[0, 0, 0, 0, 0, 0]);
+        assert_eq!(server_task.await.unwrap(), query.len());
+    }
 }
 
 #[cfg(test)]
