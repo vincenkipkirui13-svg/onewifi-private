@@ -495,6 +495,7 @@ internal class GatewayForegroundService : Service() {
         // a successful renewal so a stale bridge cannot outlive its lease.
         private const val MAX_HEARTBEAT_GAP_MS = 60_000L
         private const val EGRESS_POLL_INTERVAL_MS = 75L
+        private const val MAX_CONCURRENT_EGRESS_SOCKET_CREATIONS = 16
         private const val PEER_REVOCATION_POLL_INTERVAL_MS = 10_000L
 
         @Volatile private var pendingConfig: String? = null
