@@ -247,14 +247,19 @@ impl MultiPeerSessionRegistry {
                     // source/peer address, not the packet's remote destination.
                     // Read the actual destination from the validated IPv4 header.
                     let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-                    if packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17)
-                        && self.flow_policy.authorize_outbound(
-                            &peer_key,
-                            peer.assigned_ip,
-                            packet,
-                            Instant::now(),
-                        ).is_err()
-                    {
+                    // The gateway stack currently supports only authenticated
+                    // TCP and UDP flows. Do not inject ICMP or any other IPv4
+                    // protocol into the userspace stack: ICMP handling and its
+                    // return-path ownership policy are not implemented.
+                    if !packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17) {
+                        return GatewayPacketResult::Dropped;
+                    }
+                    if self.flow_policy.authorize_outbound(
+                        &peer_key,
+                        peer.assigned_ip,
+                        packet,
+                        Instant::now(),
+                    ).is_err() {
                         return GatewayPacketResult::Dropped;
                     }
                     peer.endpoint = Some(source);
