@@ -1587,13 +1587,9 @@ mod tcp_broker_bridge_integration_tests {
             add_rx,
         ));
 
-        let remote_private_bytes: [u8; 32] =
-            STANDARD.decode(remote_private).unwrap().try_into().unwrap();
-        let gateway_public_bytes: [u8; 32] =
-            STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
         let mut remote = Tunn::new(
-            StaticSecret::from(remote_private_bytes),
-            PublicKey::from(gateway_public_bytes),
+            remote_secret,
+            gateway_public,
             None,
             None,
             29,
