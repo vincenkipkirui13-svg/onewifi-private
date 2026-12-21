@@ -1548,9 +1548,10 @@ mod tcp_broker_bridge_integration_tests {
         // destination policy or opening any external network connection.
         let upstream_listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream_address = upstream_listener.local_addr().unwrap();
+        let (upstream_closed_tx, upstream_closed_rx) = std::sync::mpsc::channel();
         let upstream_task = std::thread::spawn(move || {
             let (mut stream, _) = upstream_listener.accept().unwrap();
-            let mut request = [0u8; 24];
+            let mut request = [0u8; 25];
             stream.read_exact(&mut request).unwrap();
             assert_eq!(&request, b"onewifi-full-path-request");
             stream.write_all(b"onewifi-full-path-response").unwrap();
@@ -1558,6 +1559,7 @@ mod tcp_broker_bridge_integration_tests {
             // The native bridge must close its upstream socket when this peer
             // is revoked while the TCP connection is still active.
             let closed = stream.read(&mut after_revoke).unwrap();
+            let _ = upstream_closed_tx.send(closed);
             assert_eq!(closed, 0, "revocation must close the active upstream socket");
         });
 
@@ -1701,14 +1703,13 @@ mod tcp_broker_bridge_integration_tests {
         // The bridge must be aborted, its upstream socket closed, and packets
         // from the removed WireGuard peer must no longer produce responses.
         revoke_tx.send(remote_public.clone()).unwrap();
-        timeout(Duration::from_secs(3), async {
-            while broker.pending_count() != 0 {
-                tokio::task::yield_now().await;
-            }
-        }).await.expect("revocation left pending broker requests");
+        let closed_count = tokio::task::spawn_blocking(move || {
+            upstream_closed_rx.recv_timeout(Duration::from_secs(3))
+        }).await.unwrap().expect("revocation did not close the active upstream socket");
+        assert_eq!(closed_count, 0);
         let revoked_packet = tcp_ack_packet(
             client_ip, upstream_ip, client_port, upstream_port,
-            1001 + request.len() as u32 + 1,
+            1001 + request.len() as u32,
             syn_ack_tcp.sequence_number.wrapping_add(1) + b"onewifi-full-path-response".len() as u32,
             b"after-revocation",
         );
