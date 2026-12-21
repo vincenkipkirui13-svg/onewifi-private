@@ -1204,13 +1204,9 @@ mod tests {
             Arc::new(AtomicU8::new(0)),
         ));
 
-        let remote_private_bytes: [u8; 32] =
-            STANDARD.decode(remote_private).unwrap().try_into().unwrap();
-        let gateway_public_bytes: [u8; 32] =
-            STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
         let mut remote = Tunn::new(
-            StaticSecret::from(remote_private_bytes),
-            PublicKey::from(gateway_public_bytes),
+            remote_secret,
+            gateway_public,
             None,
             None,
             19,
@@ -1408,6 +1404,11 @@ mod tests {
 #[cfg(test)]
 mod tcp_broker_bridge_integration_tests {
     use super::*;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use boringtun::noise::{Tunn, TunnResult};
+    use boringtun::x25519::{PublicKey, StaticSecret};
+    use std::net::IpAddr;
     use std::os::fd::{FromRawFd, IntoRawFd};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -1537,8 +1538,13 @@ mod tcp_broker_bridge_integration_tests {
         use std::net::{TcpListener, TcpStream};
         use std::os::fd::IntoRawFd;
 
-        let (gateway_private, gateway_public) = keypair(111);
-        let (remote_private, remote_public) = keypair(112);
+        let gateway_private_bytes = [111u8; 32];
+        let remote_private_bytes = [112u8; 32];
+        let gateway_secret = StaticSecret::from(gateway_private_bytes);
+        let remote_secret = StaticSecret::from(remote_private_bytes);
+        let gateway_public = PublicKey::from(&gateway_secret);
+        let remote_public = STANDARD.encode(PublicKey::from(&remote_secret).as_bytes());
+        let gateway_private = STANDARD.encode(gateway_private_bytes);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
         registry.add_peer(&remote_public, "10.77.0.2").unwrap();
 
@@ -1620,7 +1626,11 @@ mod tcp_broker_bridge_integration_tests {
         let upstream_ip = Ipv4Addr::new(1, 1, 1, 1);
         let client_port = 41_123;
         let upstream_port = upstream_address.port();
-        let syn = tcp_syn_packet(client_ip, upstream_ip, client_port, upstream_port, 1000);
+        let syn_builder = etherparse::PacketBuilder::ipv4(
+            client_ip.octets(), upstream_ip.octets(), 64,
+        ).tcp(client_port, upstream_port, 1000, 4096).syn();
+        let mut syn = Vec::with_capacity(syn_builder.size(0));
+        syn_builder.write(&mut syn, &[]).unwrap();
         let encrypted_syn = encrypt_peer_packet(&mut remote, &syn, &mut encrypted_buffer);
         client.send_to(&encrypted_syn, gateway_address).await.unwrap();
 
@@ -1692,7 +1702,11 @@ mod tcp_broker_bridge_integration_tests {
                 if let Some(etherparse::TransportHeader::Tcp(header)) = parsed.transport {
                     assert_eq!(header.source_port, upstream_port);
                     assert_eq!(header.destination_port, client_port);
-                    received_response.extend_from_slice(parsed.payload);
+                    let ip_header_len = usize::from(packet[0] & 0x0f) * 4;
+                    let tcp_header_len = usize::from(packet[ip_header_len + 12] >> 4) * 4;
+                    received_response.extend_from_slice(
+                        &packet[ip_header_len + tcp_header_len..],
+                    );
                 }
             }
         }).await.expect("upstream response did not return through the encrypted peer tunnel");
