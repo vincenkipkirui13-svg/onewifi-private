@@ -1,8 +1,9 @@
-//! Bounded, dependency-free flow ownership policy for the future gateway router.
+//! Bounded, dependency-free flow ownership policy for the gateway packet path.
 //!
-//! This module does not open sockets, perform NAT, or forward packets. It records
-//! which authenticated peer initiated a TCP/UDP IPv4 flow and authorizes only
-//! matching reverse packets to return to that same peer.
+//! The policy records which authenticated peer initiated a TCP/UDP IPv4 flow
+//! and authorizes only matching reverse packets to return to that same peer.
+//! Socket creation and the experimental egress/NAT boundary live in the shared
+//! UDP listener and Android socket broker; end-to-end reachability is unverified.
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -86,6 +87,11 @@ impl FlowPolicy {
         let tuple = parse_ipv4_transport(packet)?;
         if tuple.source != assigned_ip {
             return Err("Packet source does not match the authenticated peer address.");
+        }
+        // Apply the public-destination policy only to new outbound requests.
+        // Return packets must be allowed to target the peer's private tunnel IP.
+        if !is_globally_routable_ipv4(tuple.destination) {
+            return Err("Special-use or non-public IPv4 destinations are not allowed.");
         }
         self.expire(now);
 
@@ -176,6 +182,74 @@ impl FlowPolicy {
     }
 }
 
+fn ipv4_header_checksum_valid(header: &[u8]) -> bool {
+    if header.len() != 20 { return false; }
+    let mut sum = 0u32;
+    for word in header.chunks_exact(2) {
+        sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
+/// Validate TCP/UDP checksums against the IPv4 pseudo-header.
+/// IPv4 UDP explicitly permits a zero checksum; TCP does not.
+fn transport_checksum_valid(
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+    protocol: u8,
+    segment: &[u8],
+) -> bool {
+    if protocol == 17 && segment.len() >= 8 && segment[6] == 0 && segment[7] == 0 {
+        return true;
+    }
+    let mut sum = 0u64;
+    let mut add_words = |bytes: &[u8]| {
+        for word in bytes.chunks(2) {
+            let value = if word.len() == 2 {
+                u16::from_be_bytes([word[0], word[1]])
+            } else {
+                u16::from_be_bytes([word[0], 0])
+            };
+            sum += u64::from(value);
+        }
+    };
+    add_words(&source.octets());
+    add_words(&destination.octets());
+    add_words(&[0, protocol]);
+    add_words(&(segment.len() as u16).to_be_bytes());
+    add_words(segment);
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    sum == 0xffff
+}
+
+
+/// Defense-in-depth destination filter. Android repeats this policy immediately
+/// before creating a physical-Wi-Fi socket; rejecting here prevents private,
+/// link-local, documentation, and special-use destinations from entering the
+/// egress broker queue at all.
+fn is_globally_routable_ipv4(address: Ipv4Addr) -> bool {
+    let [a, b, c, _] = address.octets();
+    if a == 0 || a == 10 || a == 127 || a >= 224 { return false; }
+    if a == 100 && (64..=127).contains(&b) { return false; }
+    if a == 169 && b == 254 { return false; }
+    if a == 172 && (16..=31).contains(&b) { return false; }
+    if a == 192 && b == 0 && (c == 0 || c == 2) { return false; }
+    if a == 192 && b == 168 { return false; }
+    if a == 192 && b == 31 && c == 196 { return false; }
+    if a == 192 && b == 52 && c == 193 { return false; }
+    if a == 192 && b == 88 && c == 99 { return false; }
+    if a == 192 && b == 175 && c == 48 { return false; }
+    if a == 198 && (b == 18 || b == 19) { return false; }
+    if a == 198 && b == 51 && c == 100 { return false; }
+    if a == 203 && b == 0 && c == 113 { return false; }
+    true
+}
+
 /// Parse a complete, unfragmented IPv4 TCP/UDP packet into its five-tuple.
 /// Fragmentation is rejected until reassembly is explicitly implemented.
 fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
@@ -183,16 +257,21 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
         return Err("Malformed IPv4 header.");
     }
     let header_len = usize::from(packet[0] & 0x0f) * 4;
-    if header_len < 20 || header_len > packet.len() {
-        return Err("Invalid IPv4 header length.");
+    // The current egress path supports only a plain IPv4 header; rejecting
+    // options avoids ambiguous source-routing semantics.
+    if header_len != 20 || header_len > packet.len() {
+        return Err("IPv4 options are not supported by gateway egress.");
     }
     let total_len = usize::from(u16::from_be_bytes([packet[2], packet[3]]));
     if total_len != packet.len() || total_len < header_len {
         return Err("IPv4 total length does not match packet size.");
     }
     let fragment_field = u16::from_be_bytes([packet[6], packet[7]]);
-    if fragment_field & 0x3fff != 0 {
-        return Err("Fragmented IPv4 packets are not supported.");
+    if fragment_field & 0xbfff != 0 {
+        return Err("Reserved or fragmented IPv4 packets are not supported.");
+    }
+    if !ipv4_header_checksum_valid(&packet[..header_len]) {
+        return Err("IPv4 header checksum is invalid.");
     }
 
     let source = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
@@ -214,6 +293,9 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
             if tcp_header_len < 20 || tcp_header_len > transport.len() {
                 return Err("Invalid TCP header length.");
             }
+            if !transport_checksum_valid(source, destination, 6, transport) {
+                return Err("TCP checksum is invalid.");
+            }
             (Protocol::Tcp,
              u16::from_be_bytes([transport[0], transport[1]]),
              u16::from_be_bytes([transport[2], transport[3]]))
@@ -225,6 +307,9 @@ fn parse_ipv4_transport(packet: &[u8]) -> Result<FlowTuple, &'static str> {
             let udp_len = usize::from(u16::from_be_bytes([transport[4], transport[5]]));
             if udp_len != transport.len() || udp_len < 8 {
                 return Err("Invalid UDP length.");
+            }
+            if !transport_checksum_valid(source, destination, 17, transport) {
+                return Err("UDP checksum is invalid.");
             }
             (Protocol::Udp,
              u16::from_be_bytes([transport[0], transport[1]]),
@@ -267,7 +352,122 @@ mod tests {
         } else {
             bytes[24..26].copy_from_slice(&(8u16).to_be_bytes());
         }
+        let mut sum = 0u32;
+        for word in bytes[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        let checksum = !(sum as u16);
+        bytes[10..12].copy_from_slice(&checksum.to_be_bytes());
+
+        // Construct valid transport checksums so policy tests exercise the
+        // same validation path as packets emitted by a real tunnel peer.
+        let transport = &bytes[20..];
+        let source_octets = source.octets();
+        let destination_octets = destination.octets();
+        let protocol_bytes = [0, protocol];
+        let length_bytes = (transport.len() as u16).to_be_bytes();
+        let mut pseudo_sum = 0u64;
+        for word in [
+            source_octets.as_slice(),
+            destination_octets.as_slice(),
+            protocol_bytes.as_slice(),
+            length_bytes.as_slice(),
+            transport,
+        ].into_iter().flat_map(|part| part.chunks(2)) {
+            let value = if word.len() == 2 { u16::from_be_bytes([word[0], word[1]]) }
+                else { u16::from_be_bytes([word[0], 0]) };
+            pseudo_sum += u64::from(value);
+        }
+        while (pseudo_sum >> 16) != 0 {
+            pseudo_sum = (pseudo_sum & 0xffff) + (pseudo_sum >> 16);
+        }
+        let mut transport_checksum = !(pseudo_sum as u16);
+        if transport_checksum == 0 { transport_checksum = 0xffff; }
+        let checksum_offset = if protocol == 6 { 36 } else { 26 };
+        bytes[checksum_offset..checksum_offset + 2]
+            .copy_from_slice(&transport_checksum.to_be_bytes());
         bytes
+    }
+
+    #[test]
+    fn rejects_invalid_tcp_and_udp_transport_checksums() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+
+        let mut bad_tcp = packet(6, A_IP, SERVER_IP, 41000, 443);
+        bad_tcp[36] ^= 0x01;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_tcp, now).is_err());
+
+        let mut bad_udp = packet(17, A_IP, SERVER_IP, 41001, 53);
+        bad_udp[26] ^= 0x01;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_udp, now).is_err());
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_public_and_special_use_ipv4_egress_destinations() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(32).unwrap();
+        let blocked = [
+            "0.1.2.3", "10.1.2.3", "100.64.0.1", "127.0.0.1",
+            "169.254.1.1", "172.16.0.1", "192.0.0.1", "192.0.2.1",
+            "192.31.196.1", "192.52.193.1", "192.88.99.1",
+            "192.168.1.1", "192.175.48.1", "198.18.0.1",
+            "198.51.100.1", "203.0.113.1", "224.0.0.1", "240.0.0.1",
+        ];
+        for (index, address) in blocked.iter().enumerate() {
+            let destination = address.parse().unwrap();
+            let packet = packet(
+                17, A_IP, destination, 52000 + index as u16, 53,
+            );
+            assert!(
+                policy.authorize_outbound(PEER_A, A_IP, &packet, now).is_err(),
+                "{address} must not enter the egress flow table",
+            );
+        }
+        assert!(policy.is_empty());
+    }
+
+    #[test]
+    fn accepts_public_ipv4_egress_destinations() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(4).unwrap();
+        for (index, address) in ["1.1.1.1", "8.8.8.8", "192.0.1.1"].iter().enumerate() {
+            let destination = address.parse().unwrap();
+            let packet = packet(17, A_IP, destination, 53000 + index as u16, 53);
+            policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
+        }
+        assert_eq!(policy.len(), 3);
+    }
+
+    #[test]
+    fn accepts_ipv4_udp_packets_with_checksum_disabled() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let mut packet = packet(17, A_IP, SERVER_IP, 41002, 53);
+        packet[26] = 0;
+        packet[27] = 0;
+        policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
+    }
+
+    #[test]
+    fn rejects_ipv4_options_reserved_flags_and_invalid_header_checksum() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(8).unwrap();
+        let valid = packet(17, A_IP, SERVER_IP, 41000, 53);
+        let mut reserved_flag = valid.clone();
+        reserved_flag[6..8].copy_from_slice(&0x8000u16.to_be_bytes());
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &reserved_flag, now).is_err());
+        let mut bad_checksum = valid.clone();
+        bad_checksum[8] ^= 1;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &bad_checksum, now).is_err());
+        let mut options = valid;
+        options[0] = 0x46;
+        assert!(policy.authorize_outbound(PEER_A, A_IP, &options, now).is_err());
+        assert!(policy.is_empty());
     }
 
     #[test]
@@ -322,6 +522,25 @@ mod tests {
     }
 
     #[test]
+    fn accepts_ipv4_dont_fragment_flag() {
+        let now = Instant::now();
+        let mut policy = FlowPolicy::new(2).unwrap();
+        let mut packet = packet(17, A_IP, SERVER_IP, 45001, 53);
+        packet[6..8].copy_from_slice(&0x4000u16.to_be_bytes());
+        packet[10] = 0;
+        packet[11] = 0;
+        let mut sum = 0u32;
+        for word in packet[..20].chunks_exact(2) {
+            sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        policy.authorize_outbound(PEER_A, A_IP, &packet, now).unwrap();
+    }
+
+    #[test]
     fn malformed_fragmented_and_unsupported_packets_are_rejected() {
         let now = Instant::now();
         let mut policy = FlowPolicy::new(4).unwrap();
@@ -331,6 +550,16 @@ mod tests {
 
         let mut fragmented = packet(17, A_IP, SERVER_IP, 45000, 53);
         fragmented[6..8].copy_from_slice(&0x2000u16.to_be_bytes());
+        fragmented[10] = 0;
+        fragmented[11] = 0;
+        let mut fragment_sum = 0u32;
+        for word in fragmented[..20].chunks_exact(2) {
+            fragment_sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (fragment_sum >> 16) != 0 {
+            fragment_sum = (fragment_sum & 0xffff) + (fragment_sum >> 16);
+        }
+        fragmented[10..12].copy_from_slice(&(!(fragment_sum as u16)).to_be_bytes());
         assert!(policy.authorize_outbound(PEER_A, A_IP, &fragmented, now).is_err());
 
         let icmp = packet(1, A_IP, SERVER_IP, 45000, 53);

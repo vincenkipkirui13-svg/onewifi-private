@@ -13,10 +13,10 @@ import java.net.Socket
 internal data class BoundHomeGatewayEgressSocket(val fileDescriptor: Int, val network: Network)
 
 /**
- * Creates one outbound socket at a time on the selected physical home Wi-Fi.
- * The returned descriptor belongs to the caller until JNI accepts it. Native
- * code must adopt and close it exactly once. The native packet stack does not
- * yet request or consume these descriptors.
+ * Creates outbound TCP/UDP sockets on the selected validated physical home
+ * Wi-Fi. The returned descriptor is handed to the native egress broker; once
+ * JNI accepts it, Rust owns the descriptor and closes it exactly once.
+ * Sockets are rejected if the selected Wi-Fi or active network has changed.
  */
 internal class HomeGatewayEgressSocketFactory(context: Context) {
     private val connectivityManager =
@@ -76,18 +76,56 @@ internal class HomeGatewayEgressSocketFactory(context: Context) {
                 capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
                 !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
         ) { "Outbound gateway sockets require validated physical home Wi-Fi." }
+        // A missing active network or missing capabilities is not evidence
+        // that the selected Wi-Fi is still the device's usable default route.
+        // Fail closed rather than accepting an ambiguous network transition.
         val active = connectivityManager.activeNetwork
-        if (active != null) {
-            val activeCapabilities = connectivityManager.getNetworkCapabilities(active)
-            check(active == network &&
-                activeCapabilities?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true
-            ) { "The active network changed; home gateway egress is blocked." }
+        check(active != null && active == network) {
+            "The active network changed or is unavailable; home gateway egress is blocked."
         }
+        val activeCapabilities = connectivityManager.getNetworkCapabilities(active)
+        check(
+            activeCapabilities != null &&
+                activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                activeCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                activeCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !activeCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        ) { "The active network is not validated physical home Wi-Fi; gateway egress is blocked." }
         return network
     }
 
     companion object {
-        const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000
+        // The native broker expires socket hand-offs after five seconds. Keep
+        // TCP connect attempts shorter so a slow endpoint cannot monopolize
+        // the single Android socket worker beyond the request lifetime.
+        const val DEFAULT_CONNECT_TIMEOUT_MS = 4_000
         const val MAX_CONNECT_TIMEOUT_MS = 15_000
+    }
+}
+
+
+/**
+ * Parses only canonical dotted-decimal IPv4 literals. This deliberately avoids
+ * InetAddress hostname resolution so malformed/native request data can never
+ * trigger DNS lookups on the gateway phone.
+ */
+internal object HomeGatewayIpv4AddressParser {
+    fun parse(value: String): InetAddress {
+        val parts = value.split('.')
+        require(parts.size == 4) { "Egress destination must be a dotted-decimal IPv4 literal." }
+        val octets = ByteArray(4) { index ->
+            val part = parts[index]
+            require(part.isNotEmpty() && part.all { it in '0'..'9' }) {
+                "Egress destination contains a non-decimal IPv4 octet."
+            }
+            require(part == "0" || !part.startsWith('0')) {
+                "Egress destination IPv4 octets must not contain leading zeros."
+            }
+            val number = part.toIntOrNull()
+                ?: throw IllegalArgumentException("Egress destination IPv4 octet is out of range.")
+            require(number in 0..255) { "Egress destination IPv4 octet is out of range." }
+            number.toByte()
+        }
+        return InetAddress.getByAddress(octets)
     }
 }

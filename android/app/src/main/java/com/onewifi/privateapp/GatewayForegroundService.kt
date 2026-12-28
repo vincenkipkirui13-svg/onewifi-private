@@ -166,7 +166,7 @@ internal class GatewayForegroundService : Service() {
             // UDP flows begin requesting sockets. Each returned descriptor is
             // transferred once; rejected descriptors are closed here.
             egressSocketJob = startEgressSocketWorker(handle, networkGeneration)
-            peerRevocationJob = startPeerRevocationWorker(handle, credential)
+            peerRevocationJob = startPeerSyncWorker(handle, credential)
 
             // Ownership transfers to Rust at JNI entry; Rust closes the descriptor on exit.
             val socketFd = pendingSocketFd
@@ -220,7 +220,14 @@ internal class GatewayForegroundService : Service() {
     private fun startEgressSocketWorker(handle: Long, networkGeneration: AtomicLong): Job =
         serviceScope.launch(Dispatchers.IO) {
             val factory = HomeGatewayEgressSocketFactory(this@GatewayForegroundService)
+            val socketJobs = mutableSetOf<Job>()
             while (isActive && !stopping.get()) {
+                socketJobs.removeAll { it.isCompleted }
+                if (socketJobs.size >= MAX_CONCURRENT_EGRESS_SOCKET_CREATIONS) {
+                    delay(EGRESS_POLL_INTERVAL_MS)
+                    continue
+                }
+
                 val encoded = try {
                     NativeGatewayBridge.nextEgressRequest(handle)
                 } catch (error: Exception) {
@@ -232,42 +239,50 @@ internal class GatewayForegroundService : Service() {
                     continue
                 }
 
-                var detachedFd = -1
-                var transferred = false
-                var protocol = "unknown"
-                try {
-                    val request = JSONObject(encoded)
-                    protocol = request.getString("protocol")
-                    check(protocol == "udp" || protocol == "tcp") { "Unsupported egress transport." }
-                    val requestId = request.getLong("requestId")
-                    val generation = request.getLong("networkGeneration")
-                    check(generation == networkGeneration.get()) {
-                        "Egress request belongs to an obsolete home Wi-Fi generation."
-                    }
-                    val destination = InetAddress.getByName(request.getString("destinationIp"))
-                    val port = request.getInt("destinationPort")
-                    check(request.getLong("deadlineUnixMs") > System.currentTimeMillis()) {
-                        "Egress request expired before socket creation."
-                    }
-                    val bound = if (protocol == "tcp") {
-                        factory.createTcpSocket(destination, port)
-                    } else {
-                        factory.createUdpSocket(destination, port)
-                    }
-                    detachedFd = bound.fileDescriptor
-                    check(generation == networkGeneration.get()) {
-                        "Home Wi-Fi changed while the egress socket was being created."
-                    }
-                    NativeGatewayBridge.submitEgressSocket(handle, requestId, generation, detachedFd)
-                    transferred = true
-                } catch (error: Exception) {
-                    android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
-                } finally {
-                    if (detachedFd >= 0 && !transferred) {
-                        try {
-                            ParcelFileDescriptor.adoptFd(detachedFd).close()
-                        } catch (closeError: Exception) {
-                            android.util.Log.w(TAG, "Could not close rejected egress descriptor.", closeError)
+                // Socket creation runs independently: one slow TCP connect must
+                // not block other family peers' already-queued UDP/TCP requests.
+                // The native broker caps total pending requests at the same 16.
+                socketJobs += launch(Dispatchers.IO) {
+                    var detachedFd = -1
+                    var transferred = false
+                    var protocol = "unknown"
+                    try {
+                        val request = JSONObject(encoded)
+                        val validated = GatewayEgressRequest(
+                            protocol = request.getString("protocol"),
+                            requestId = request.getLong("requestId"),
+                            networkGeneration = request.getLong("networkGeneration"),
+                            destinationIp = request.getString("destinationIp"),
+                            destinationPort = request.getInt("destinationPort"),
+                            deadlineUnixMs = request.getLong("deadlineUnixMs")
+                        )
+                        protocol = validated.protocol
+                        val destination = validated.validate(
+                            expectedNetworkGeneration = networkGeneration.get(),
+                            nowUnixMs = System.currentTimeMillis()
+                        )
+                        val bound = if (protocol == "tcp") {
+                            factory.createTcpSocket(destination, validated.destinationPort)
+                        } else {
+                            factory.createUdpSocket(destination, validated.destinationPort)
+                        }
+                        detachedFd = bound.fileDescriptor
+                        check(validated.networkGeneration == networkGeneration.get()) {
+                            "Home Wi-Fi changed while the egress socket was being created."
+                        }
+                        NativeGatewayBridge.submitEgressSocket(
+                            handle, validated.requestId, validated.networkGeneration, detachedFd
+                        )
+                        transferred = true
+                    } catch (error: Exception) {
+                        android.util.Log.w(TAG, "A bounded $protocol egress socket request was rejected.", error)
+                    } finally {
+                        if (detachedFd >= 0 && !transferred) {
+                            try {
+                                ParcelFileDescriptor.adoptFd(detachedFd).close()
+                            } catch (closeError: Exception) {
+                                android.util.Log.w(TAG, "Could not close rejected egress descriptor.", closeError)
+                            }
                         }
                     }
                 }
@@ -275,30 +290,95 @@ internal class GatewayForegroundService : Service() {
         }
 
     /**
-     * Reconciles owner-side device revocations while the native peer listener is
-     * active. Each assignment is attempted once per service run; failures are
-     * retried on the next poll. The native operation is idempotent.
+     * Installs pending peers only after the native listener reports that its
+     * UDP socket is bound. A peer is acknowledged server-side only after the
+     * native registry confirms the exact key/address pair and the gateway
+     * signs a fresh, assignment-bound challenge with its Android Keystore key.
+     * Exact native retries are idempotent. Revocations are applied after the
+     * queue additions, and vpnReady remains false until end-to-end forwarding
+     * is independently verified.
      */
-    private fun startPeerRevocationWorker(handle: Long, credential: String): Job =
+    private fun startPeerSyncWorker(handle: Long, credential: String): Job =
         serviceScope.launch(Dispatchers.IO) {
-            val processedAssignments = mutableSetOf<String>()
-            val api = GatewayPeerSyncApi()
+            val processedRevocations = mutableSetOf<String>()
+            val queueApi = GatewayPeerSyncApi()
+            val receiptApi = InstallationReceiptApi()
+            val signingKeys = InstallationSigningKeyStore()
+            var signingPublicKey: String? = null
+            var listenerReady = false
             while (isActive && !stopping.get()) {
                 try {
-                    val queue = api.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                    if (!listenerReady) {
+                        val status = NativeGatewayBridge.status(handle)
+                        if (status.startsWith("Failed") || status == "Stopped") {
+                            throw IllegalStateException("Native listener stopped before peer synchronization.")
+                        }
+                        listenerReady = status.startsWith("Listening")
+                        if (!listenerReady) {
+                            delay(PEER_REVOCATION_POLL_INTERVAL_MS)
+                            continue
+                        }
+                    }
+
+                    if (signingPublicKey == null) {
+                        val newPublicKey = signingKeys.publicKeyBase64Url()
+                        receiptApi.registerSigningKey(ONEWIFI_SERVICE_URL, credential, newPublicKey)
+                        signingPublicKey = newPublicKey
+                    }
+                    val queue = queueApi.fetchPendingPeers(ONEWIFI_SERVICE_URL, credential)
+                    for (peer in queue.peers) {
+                        if (!isActive || stopping.get()) break
+                        try {
+                            // Reinstall active assignments into a fresh native registry after
+                            // service/process restarts. Only new pending assignments need a
+                            // signed receipt to transition the backend state to active.
+                            NativeGatewayBridge.addPeer(handle, peer.publicKey, peer.assignedAddress)
+                            if (peer.assignmentStatus == "active") {
+                                android.util.Log.i(TAG, "An active family peer was restored to the native gateway after reconciliation.")
+                                continue
+                            }
+                            val challenge = receiptApi.requestChallenge(
+                                ONEWIFI_SERVICE_URL,
+                                credential,
+                                peer.assignmentId
+                            )
+                            check(
+                                challenge.assignmentId == peer.assignmentId &&
+                                challenge.remoteDeviceId == peer.deviceId &&
+                                challenge.peerPublicKey == peer.publicKey &&
+                                challenge.assignedAddress == peer.assignedAddress
+                            ) { "Server installation challenge does not match the pending peer." }
+                            val payload = InstallationReceiptPayload.canonical(
+                                challenge,
+                                challenge.gatewayDeviceId
+                            )
+                            val signature = signingKeys.signReceipt(payload)
+                            receiptApi.submitReceipt(
+                                ONEWIFI_SERVICE_URL,
+                                credential,
+                                challenge,
+                                signature
+                            )
+                            android.util.Log.i(TAG, "The signed installation receipt was accepted for a pending family peer.")
+                        } catch (error: Exception) {
+                            android.util.Log.w(TAG, "Could not complete secure peer installation acknowledgement yet; it will be retried.", error)
+                        }
+                    }
+
+                    // Apply revocations after active-peer restoration and pending additions.
                     for (revokedPeer in queue.revokedPeers) {
                         if (!isActive || stopping.get()) break
-                        if (!processedAssignments.add(revokedPeer.assignmentId)) continue
+                        if (!processedRevocations.add(revokedPeer.assignmentId)) continue
                         try {
                             NativeGatewayBridge.revokePeer(handle, revokedPeer.publicKey)
                             android.util.Log.i(TAG, "A revoked family peer was removed from the active gateway.")
                         } catch (error: Exception) {
-                            processedAssignments.remove(revokedPeer.assignmentId)
+                            processedRevocations.remove(revokedPeer.assignmentId)
                             android.util.Log.w(TAG, "Could not apply a peer revocation yet; it will be retried.", error)
                         }
                     }
                 } catch (error: Exception) {
-                    android.util.Log.w(TAG, "Peer revocation reconciliation is temporarily unavailable.", error)
+                    android.util.Log.w(TAG, "Peer installation/revocation reconciliation is temporarily unavailable.", error)
                 }
                 delay(PEER_REVOCATION_POLL_INTERVAL_MS)
             }
@@ -415,6 +495,7 @@ internal class GatewayForegroundService : Service() {
         // a successful renewal so a stale bridge cannot outlive its lease.
         private const val MAX_HEARTBEAT_GAP_MS = 60_000L
         private const val EGRESS_POLL_INTERVAL_MS = 75L
+        private const val MAX_CONCURRENT_EGRESS_SOCKET_CREATIONS = 16
         private const val PEER_REVOCATION_POLL_INTERVAL_MS = 10_000L
 
         @Volatile private var pendingConfig: String? = null

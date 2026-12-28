@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::time::timeout;
 
 pub const TCP_EGRESS_BUFFER_BYTES: usize = 1024;
-pub const MAX_TCP_EGRESS_BYTES_PER_DIRECTION: u64 = 1024 * 1024;
+pub const MAX_TCP_EGRESS_BYTES_PER_DIRECTION: u64 = 256 * 1024 * 1024;
 pub const MAX_TCP_EGRESS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Eq, PartialEq)]
@@ -164,6 +164,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn default_budget_allows_transfers_larger_than_the_old_one_megabyte_cap() {
+        // The test endpoints must buffer the full payload because this test
+        // deliberately writes each half before reading the opposite half.
+        let endpoint_capacity = 2 * 1024 * 1024;
+        let (mut client, bridge_client) = duplex(endpoint_capacity);
+        let (bridge_upstream, mut upstream) = duplex(endpoint_capacity);
+        let limits = TcpEgressLimits::default();
+        let request = vec![0x41; 1024 * 1024 + 1];
+        let reply = vec![0x52; 1024 * 1024 + 17];
+        let expected_request_len = request.len() as u64;
+        let expected_reply_len = reply.len() as u64;
+
+        let bridge = tokio::spawn(async move {
+            bridge_tcp_streams(bridge_client, bridge_upstream, limits).await
+        });
+
+        client.write_all(&request).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut received_request = Vec::new();
+        upstream.read_to_end(&mut received_request).await.unwrap();
+        assert_eq!(received_request, request);
+
+        upstream.write_all(&reply).await.unwrap();
+        upstream.shutdown().await.unwrap();
+
+        let mut received_reply = Vec::new();
+        client.read_to_end(&mut received_reply).await.unwrap();
+        assert_eq!(received_reply, reply);
+
+        let report = bridge.await.unwrap().expect("larger bounded transfer succeeds");
+        assert_eq!(report.client_to_upstream_bytes, expected_request_len);
+        assert_eq!(report.upstream_to_client_bytes, expected_reply_len);
+    }
+
+    #[tokio::test]
     async fn rejects_zero_and_excessive_limits_before_copying() {
         let (client, bridge_client) = duplex(64);
         let (bridge_upstream, upstream) = duplex(64);
@@ -222,5 +258,53 @@ mod tests {
 
         assert_eq!(bridge.await.unwrap(), Err(TcpEgressError::ByteLimitExceeded));
         drop((client, upstream));
+    }
+}
+
+#[cfg(test)]
+mod real_tcp_socket_integration_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn bridges_a_real_tcp_client_and_upstream_server_bidirectionally() {
+        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gateway_address = gateway_listener.local_addr().unwrap();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_address = upstream_listener.local_addr().unwrap();
+
+        let upstream_server = tokio::spawn(async move {
+            let (mut server, _) = upstream_listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            server.read_to_end(&mut request).await.unwrap();
+            assert_eq!(request, b"onewifi-real-tcp-request");
+            server.write_all(b"onewifi-real-tcp-response").await.unwrap();
+            server.shutdown().await.unwrap();
+        });
+
+        let mut peer = TcpStream::connect(gateway_address).await.unwrap();
+        let (gateway_side, _) = gateway_listener.accept().await.unwrap();
+        let upstream = TcpStream::connect(upstream_address).await.unwrap();
+
+        let bridge = tokio::spawn(async move {
+            bridge_tcp_streams(
+                gateway_side,
+                upstream,
+                TcpEgressLimits::default(),
+            ).await
+        });
+
+        peer.write_all(b"onewifi-real-tcp-request").await.unwrap();
+        peer.shutdown().await.unwrap();
+
+        let mut response = Vec::new();
+        peer.read_to_end(&mut response).await.unwrap();
+        assert_eq!(response, b"onewifi-real-tcp-response");
+
+        let report = bridge.await.unwrap().expect("real TCP bridge should complete");
+        assert_eq!(report.client_to_upstream_bytes, 24);
+        assert_eq!(report.upstream_to_client_bytes, 25);
+        upstream_server.await.unwrap();
     }
 }

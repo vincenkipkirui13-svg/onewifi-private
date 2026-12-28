@@ -1,8 +1,9 @@
-//! Bounded multi-peer WireGuard session registry prototype.
+//! Bounded multi-peer WireGuard session registry.
 //!
-//! This module owns bounded BoringTun peer sessions and authenticates incoming
-//! datagrams. The shared UDP listener handles socket I/O; inner packets are not
-//! forwarded to the internet in this stage.
+//! This module owns bounded BoringTun peer sessions, authenticates incoming
+//! datagrams, and tracks each peer's assigned IPv4 address and flow ownership.
+//! The shared UDP listener and Android socket broker perform the experimental
+//! TCP/UDP egress path. Full end-to-end reachability remains unverified.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -15,7 +16,7 @@ use base64::Engine;
 use boringtun::noise::{Packet, Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 
-pub const MAX_PROTOTYPE_PEERS: usize = 3;
+pub const MAX_GATEWAY_PEERS: usize = 16;
 const FIRST_PEER_IP: u32 = 0x0A4D0002; // 10.77.0.2
 const LAST_PEER_IP: u32 = 0x0A4D00FE;  // 10.77.0.254
 
@@ -77,8 +78,8 @@ impl MultiPeerSessionRegistry {
         peer_public_key_base64: &str,
         assigned_ip: &str,
     ) -> Result<(), String> {
-        if self.peers.len() >= MAX_PROTOTYPE_PEERS {
-            return Err("Prototype peer limit reached.".into());
+        if self.peers.len() >= MAX_GATEWAY_PEERS {
+            return Err("Gateway peer capacity reached.".into());
         }
         if self.peers.contains_key(peer_public_key_base64) {
             return Err("Peer is already registered.".into());
@@ -246,14 +247,19 @@ impl MultiPeerSessionRegistry {
                     // source/peer address, not the packet's remote destination.
                     // Read the actual destination from the validated IPv4 header.
                     let destination = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-                    if packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17)
-                        && self.flow_policy.authorize_outbound(
-                            &peer_key,
-                            peer.assigned_ip,
-                            packet,
-                            Instant::now(),
-                        ).is_err()
-                    {
+                    // The gateway stack currently supports only authenticated
+                    // TCP and UDP flows. Do not inject ICMP or any other IPv4
+                    // protocol into the userspace stack: ICMP handling and its
+                    // return-path ownership policy are not implemented.
+                    if !packet.get(9).is_some_and(|protocol| *protocol == 6 || *protocol == 17) {
+                        return GatewayPacketResult::Dropped;
+                    }
+                    if self.flow_policy.authorize_outbound(
+                        &peer_key,
+                        peer.assigned_ip,
+                        packet,
+                        Instant::now(),
+                    ).is_err() {
                         return GatewayPacketResult::Dropped;
                     }
                     peer.endpoint = Some(source);
@@ -433,13 +439,25 @@ mod tests {
         assert_eq!(registry.peer_endpoint(&remote_public), None);
         let mut remote_output = [0u8; 256];
         for packet in packets { let _ = remote.decapsulate(Some(source.ip()), &packet, &mut remote_output); }
-        let mut inner_packet = vec![0u8; 20];
+        let mut inner_packet = vec![0u8; 28];
         inner_packet[0] = 0x45;
-        inner_packet[2..4].copy_from_slice(&20u16.to_be_bytes());
+        inner_packet[2..4].copy_from_slice(&28u16.to_be_bytes());
         inner_packet[8] = 64;
-        inner_packet[9] = 1;
+        inner_packet[9] = 17; // UDP is supported by the gateway egress policy.
         inner_packet[12..16].copy_from_slice(&[10, 77, 0, 2]);
         inner_packet[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        inner_packet[20..22].copy_from_slice(&40000u16.to_be_bytes());
+        inner_packet[22..24].copy_from_slice(&53u16.to_be_bytes());
+        inner_packet[24..26].copy_from_slice(&8u16.to_be_bytes());
+        // The flow-policy admission gate validates the IPv4 header checksum.
+        let mut checksum_sum = 0u32;
+        for word in inner_packet[..20].chunks_exact(2) {
+            checksum_sum += u32::from(u16::from_be_bytes([word[0], word[1]]));
+        }
+        while (checksum_sum >> 16) != 0 {
+            checksum_sum = (checksum_sum & 0xffff) + (checksum_sum >> 16);
+        }
+        inner_packet[10..12].copy_from_slice(&(!(checksum_sum as u16)).to_be_bytes());
         let mut encrypted_buffer = [0u8; 256];
         let encrypted = match remote.encapsulate(&inner_packet, &mut encrypted_buffer) {
             TunnResult::WriteToNetwork(packet) => packet.to_vec(),
@@ -515,17 +533,22 @@ mod tests {
     }
 
     #[test]
-    fn prototype_peer_limit_is_enforced() {
+    fn gateway_peer_capacity_is_enforced() {
         let (gateway_private, _) = keypair(61);
-        let (_, peer_a) = keypair(62);
-        let (_, peer_b) = keypair(63);
-        let (_, peer_c) = keypair(64);
-        let (_, peer_d) = keypair(65);
         let mut registry = MultiPeerSessionRegistry::new(&gateway_private).unwrap();
-        registry.add_peer(&peer_a, "10.77.0.2").unwrap();
-        registry.add_peer(&peer_b, "10.77.0.3").unwrap();
-        registry.add_peer(&peer_c, "10.77.0.4").unwrap();
-        assert!(registry.add_peer(&peer_d, "10.77.0.5").is_err());
-        assert_eq!(registry.peer_count(), MAX_PROTOTYPE_PEERS);
+        for index in 0..MAX_GATEWAY_PEERS {
+            let (_, peer_public) = keypair(100 + index as u8);
+            let address = Ipv4Addr::from(0x0A4D0002u32 + index as u32).to_string();
+            registry.add_peer(&peer_public, &address).unwrap();
+        }
+        let (_, overflow_peer) = keypair(120);
+        let overflow_address = Ipv4Addr::from(
+            0x0A4D0002u32 + MAX_GATEWAY_PEERS as u32
+        ).to_string();
+        assert_eq!(
+            registry.add_peer(&overflow_peer, &overflow_address),
+            Err("Gateway peer capacity reached.".to_string())
+        );
+        assert_eq!(registry.peer_count(), MAX_GATEWAY_PEERS);
     }
 }

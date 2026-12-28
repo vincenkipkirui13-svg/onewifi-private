@@ -304,7 +304,7 @@ class MainActivity : ComponentActivity() {
             gatewaySyncMessage = if (queue.peers.isEmpty()) {
                 "No valid pending peer requests. The UDP listener needs at least one approved peer request."
             } else {
-                "${queue.peers.size} valid peer request(s) waiting for gateway installation. The experimental listener supports up to three peers per run."
+                "${queue.peers.size} valid peer request(s) waiting for gateway installation. The experimental listener supports up to sixteen peers per run."
             }
             if (queue.rejectedCount > 0) {
                 gatewaySyncMessage += " Rejected ${queue.rejectedCount} malformed peer record(s)."
@@ -352,8 +352,8 @@ class MainActivity : ComponentActivity() {
                     gatewayEngineMessage = "There are no valid peer requests waiting for installation."
                     return@launch
                 }
-                if (queue.peers.size > 3) {
-                    gatewayEngineMessage = "There are ${queue.peers.size} pending peers. This prototype safely accepts at most three at a time; no peers were started."
+                if (queue.peers.size > GatewayConfigBuilder.MAX_GATEWAY_PEERS) {
+                    gatewayEngineMessage = "There are ${queue.peers.size} assigned peers. This gateway supports at most ${GatewayConfigBuilder.MAX_GATEWAY_PEERS}; no peers were started."
                     return@launch
                 }
                 val challenge = UdpChallengeApi().requestChallenge(ONEWIFI_SERVICE_URL, credential)
