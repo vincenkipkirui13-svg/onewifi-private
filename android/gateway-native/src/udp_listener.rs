@@ -1204,9 +1204,11 @@ mod tests {
             Arc::new(AtomicU8::new(0)),
         ));
 
+        let remote_private_bytes: [u8; 32] = STANDARD.decode(remote_private).unwrap().try_into().unwrap();
+        let gateway_public_bytes: [u8; 32] = STANDARD.decode(gateway_public).unwrap().try_into().unwrap();
         let mut remote = Tunn::new(
-            remote_secret,
-            gateway_public,
+            StaticSecret::from(remote_private_bytes),
+            PublicKey::from(gateway_public_bytes),
             None,
             None,
             19,
